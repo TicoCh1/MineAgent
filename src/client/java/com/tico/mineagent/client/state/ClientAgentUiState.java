@@ -38,6 +38,7 @@ public final class ClientAgentUiState {
 	private static final int MAX_LOG_ENTRIES = 300;
 	private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm:ss");
 	private static final List<LogEntry> LOGS = new ArrayList<>();
+	private static long sessionGeneration;
 	private static boolean configured;
 	private static String providerId = "openai";
 	private static String model = "";
@@ -57,6 +58,25 @@ public final class ClientAgentUiState {
 	private static GpuCaptureImageSet gpuCaptureResult;
 
 	private ClientAgentUiState() {
+	}
+
+	public static void reset() {
+		sessionGeneration++;
+		setRaycastResult(null);
+		setGpuCaptureResult(null);
+		LOGS.clear();
+		configured = false;
+		providerId = "openai";
+		model = "";
+		status = "no running agent";
+		currentActivity = "idle";
+		awaitingApproval = false;
+		completedSteps = 0;
+		activeProjectId = "default";
+		sandboxPermissionMode = "strict";
+		awaitingSandboxExpansion = false;
+		sandboxExpansionSummary = "";
+		plan = AgentPlanSnapshot.empty();
 	}
 
 	public static void registerReceivers() {
@@ -209,8 +229,13 @@ public final class ClientAgentUiState {
 	}
 
 	private static void runGpuCaptureRequest(GpuCaptureRequestPayload payload) {
+		long generation = sessionGeneration;
 		ClientGpuCapture.capture(payload).whenComplete((result, throwable) -> {
 			Runnable reply = () -> {
+				if (generation != sessionGeneration) {
+					release(result);
+					return;
+				}
 				if (throwable != null || result == null) {
 					addLog("error", "MineAgent GPU capture failed: " + (throwable == null ? "unknown error" : throwable.getMessage()));
 					if (payload.requestId() <= 0 || !ClientPlayNetworking.canSend(GpuCaptureResultPayload.ID)) {
@@ -253,8 +278,8 @@ public final class ClientAgentUiState {
 						result.durationMillis(),
 						result.images().size(),
 						imageLabels(result),
-						"Clean GPU capture rendered and displayed in the MineAgent UI with MineAgent overlays suppressed and temporary night-vision normalization. " + savedFilesSummary(gpuLocalFiles(result)) + " Image pixels are attached to the next model request when this capture was requested by the agent.",
-						String.join("\n", gpuLocalFiles(result))));
+						"Offscreen capture rendered and displayed in the MineAgent UI. See capture_metadata for channel and section details. " + savedFilesSummary(gpuLocalFiles(result)) + " Image pixels are attached to the next model request when this capture was requested by the agent.",
+						String.join("\n", gpuLocalFiles(result)), result.metadataJson()));
 			};
 			Minecraft.getInstance().execute(reply);
 		});

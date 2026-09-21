@@ -25,6 +25,9 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.tico.mineagent.agent.python.PythonTools;
+import com.tico.mineagent.agent.python.PythonProcess;
 import net.minecraft.commands.CommandBuildContext;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
@@ -32,6 +35,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ServerLevel;
 
 import com.tico.mineagent.MineAgent;
+import com.tico.mineagent.util.ServerTasks;
 import com.tico.mineagent.geometry.EditRegionLimiter;
 import com.tico.mineagent.network.GpuCaptureRequestPayload;
 import com.tico.mineagent.network.GpuCaptureResultPayload;
@@ -56,6 +60,7 @@ public final class AgentRuntime {
 	private static final int MAX_BLOCKING_PREVIEW_POSITIONS = 64;
 	private static final Gson PRETTY_GSON = new GsonBuilder().setPrettyPrinting().create();
 	private final ExecutorService executor = Executors.newCachedThreadPool(new AgentThreadFactory());
+	private final ThreadLocal<RunningAgent> executingAgent = new ThreadLocal<>();
 	private final ConcurrentMap<UUID, RunningAgent> runningAgents = new ConcurrentHashMap<>();
 	private final ConcurrentMap<UUID, Boolean> externalWorldMayNeedSettlement = new ConcurrentHashMap<>();
 	private final ConcurrentMap<UUID, Boolean> virtualCameraContextAvailable = new ConcurrentHashMap<>();
@@ -134,6 +139,19 @@ public final class AgentRuntime {
 		return running != null && running.approveContinuation();
 	}
 
+	public void stopAll() {
+		for (RunningAgent running : runningAgents.values()) {
+			running.cancel();
+		}
+		runningAgents.clear();
+		for (PendingSandboxExpansion pending : pendingSandboxExpansions.values()) {
+			pending.future().complete(false);
+		}
+		pendingSandboxExpansions.clear();
+		externalWorldMayNeedSettlement.clear();
+		virtualCameraContextAvailable.clear();
+	}
+
 	public void stop(ServerPlayer player) {
 		RunningAgent running = runningAgents.remove(player.getUUID());
 		if (running != null) {
@@ -160,7 +178,7 @@ public final class AgentRuntime {
 		}
 
 		SandboxSession sandbox = SandboxSessions.get(player);
-		if (!sandbox.hasCompleteBounds()) {
+		if (!sandbox.canEdit()) {
 			return StartResult.failed("MineAgent sandbox is incomplete. Use //mineagent tool and select two blocks before starting the agent.");
 		}
 
@@ -189,20 +207,25 @@ public final class AgentRuntime {
 		MineAgentNetworking.clearAgentEditBounds(player);
 		AgentPlanStates.clear(player);
 		virtualCameraContextAvailable.remove(playerId);
+		running.runLog = runLog;
 		Future<?> task = executor.submit(() -> runLoop(server, playerId, resolved, prompt, registryAccess, running, runLog, continueProject));
 		running.attachTask(task);
 		return StartResult.started(resolved.safeSummary());
 	}
 
 	private void runLoop(MinecraftServer server, UUID playerId, AgentCredentials credentials, String prompt, CommandBuildContext registryAccess, RunningAgent running, AgentRunLogger runLog, boolean continueProject) {
+		executingAgent.set(running);
 		String finishStatus = "unknown";
 		String finishMessage = "";
 		try {
+			if (running.cancelled()) {
+				return;
+			}
 			MineAgentMcpRegistry registry = MineAgentMcpRegistry.create(registryAccess);
 			List<AgentTool> modelTools = modelTools(registry.tools());
 			Map<String, AgentTool> toolsByName = index(modelTools);
 			AgentModelProvider provider = AgentProviders.create(credentials.provider());
-			List<AgentImageAttachment> initialImages = captureInitialSandboxIsometric(server, playerId, runLog);
+			List<AgentImageAttachment> initialImages = List.of(); // The model chooses explicit camera parameters before editing.
 			String initialContext = collectInitialPromptContext(server, playerId, credentials, modelTools, registry.resources(), initialImages);
 			runLog.event("prompt_context", promptContextData(initialContext));
 			AgentConversationRestore restore = continueProject ? loadConversationRestore(server, playerId, credentials, runLog) : skipConversationRestore(runLog);
@@ -211,12 +234,6 @@ public final class AgentRuntime {
 			runLog.event("tool_registry", toolRegistryData(modelTools));
 
 			for (int step = 1; !running.cancelled(); step++) {
-				if (step > 1 && (step - 1) % APPROVAL_SEGMENT_STEPS == 0 && !waitForContinuation(server, playerId, running, step - 1)) {
-					finishStatus = "stopped";
-					finishMessage = "Stopped before continuing past " + (step - 1) + " tool-loop steps.";
-					send(server, playerId, "MineAgent agent stopped before continuing past " + (step - 1) + " tool-loop steps.");
-					return;
-				}
 
 				runLog.event("step_start", stepData(step, pendingResults.size()));
 				send(server, playerId, "ui", "MineAgent thinking, step " + step + ".");
@@ -233,6 +250,9 @@ public final class AgentRuntime {
 						throw exception;
 					}
 				}
+				if (running.cancelled()) {
+					break;
+				}
 				persistConversationState(server, playerId, conversation, runLog);
 				runLog.event("model_turn", modelTurnData(step, turn));
 				if (!turn.text().isBlank()) {
@@ -246,7 +266,6 @@ public final class AgentRuntime {
 					return;
 				}
 
-				running.setCompletedSteps(step);
 				sendDetail(server, playerId, "tool", "MineAgent executing " + turn.toolCalls().size() + " tool call(s), step " + step + ".", toolCallList(turn.toolCalls()));
 				pendingResults = executeToolCalls(server, playerId, registryAccess, toolsByName, turn.toolCalls(), runLog);
 			}
@@ -274,16 +293,39 @@ public final class AgentRuntime {
 		} finally {
 			runLog.finish(finishStatus, finishMessage);
 			runLog.close();
-			clearEditBounds(server, playerId);
 			running.finish();
-			runningAgents.remove(playerId, running);
-			virtualCameraContextAvailable.remove(playerId);
+			server.execute(() -> {
+				// A stopped run can finish after its replacement has started.
+				if (runningAgents.remove(playerId, running)) {
+					virtualCameraContextAvailable.remove(playerId);
+					ServerPlayer player = server.getPlayerList().getPlayer(playerId);
+					if (player != null) {
+						MineAgentNetworking.clearAgentEditBounds(player);
+						MineAgentNetworking.sendAgentState(player);
+					}
+				}
+			});
+			executingAgent.remove();
 		}
+	}
+
+	private boolean executionCancelled() {
+		RunningAgent running = executingAgent.get();
+		return Thread.currentThread().isInterrupted() || (running != null && running.cancelled());
+	}
+
+	private void dispatchServerTask(MinecraftServer server, CompletableFuture<?> result, Runnable action) {
+		RunningAgent running = executingAgent.get();
+		if (executionCancelled()) {
+			result.cancel(false);
+			return;
+		}
+		ServerTasks.dispatch(server, result, () -> running != null && running.cancelled(), action);
 	}
 
 	private boolean waitForContinuation(MinecraftServer server, UUID playerId, RunningAgent running, int completedSteps) {
 		CompletableFuture<Boolean> approval = running.beginApproval(completedSteps);
-		send(server, playerId, "MineAgent paused after " + completedSteps + " tool-loop steps. Approve continuation in the MineAgent UI to allow the next " + APPROVAL_SEGMENT_STEPS + " steps.");
+		send(server, playerId, "MineAgent paused after " + completedSteps + " tool calls. Approve continuation in the MineAgent UI to allow the next " + APPROVAL_SEGMENT_STEPS + " tool calls.");
 		sendState(server, playerId);
 		try {
 			while (!running.cancelled()) {
@@ -316,7 +358,7 @@ public final class AgentRuntime {
 
 	private AgentConversationRestore loadConversationRestore(MinecraftServer server, UUID playerId, AgentCredentials credentials, AgentRunLogger runLog) {
 		CompletableFuture<AgentConversationRestore> future = new CompletableFuture<>();
-		server.execute(() -> {
+		dispatchServerTask(server, future, () -> {
 			try {
 				ServerPlayer player = server.getPlayerList().getPlayer(playerId);
 				if (player == null) {
@@ -331,7 +373,7 @@ public final class AgentRuntime {
 		});
 
 		try {
-			AgentConversationRestore restore = future.get(5, TimeUnit.SECONDS);
+			AgentConversationRestore restore = ServerTasks.await(future, 5);
 			runLog.event("conversation_restore", restore.toLogJson());
 			return restore;
 		} catch (Exception exception) {
@@ -343,7 +385,7 @@ public final class AgentRuntime {
 
 	private void persistConversationState(MinecraftServer server, UUID playerId, AgentConversation conversation, AgentRunLogger runLog) {
 		CompletableFuture<JsonObject> future = new CompletableFuture<>();
-		server.execute(() -> {
+		dispatchServerTask(server, future, () -> {
 			try {
 				ServerPlayer player = server.getPlayerList().getPlayer(playerId);
 				if (player == null) {
@@ -357,7 +399,7 @@ public final class AgentRuntime {
 		});
 
 		try {
-			runLog.event("conversation_state_saved", future.get(5, TimeUnit.SECONDS));
+			runLog.event("conversation_state_saved", ServerTasks.await(future, 5));
 		} catch (Exception exception) {
 			JsonObject data = new JsonObject();
 			data.addProperty("saved", false);
@@ -369,7 +411,7 @@ public final class AgentRuntime {
 	private static JsonObject conversationRestoreRetryData(Exception exception) {
 		JsonObject object = new JsonObject();
 		object.addProperty("reason", unwrapMessage(exception));
-		object.addProperty("fallback", "start fresh provider conversation and rely on project design docs plus new initial sandbox screenshots");
+		object.addProperty("fallback", "start fresh provider conversation and rely on project design docs plus model-requested camera captures");
 		return object;
 	}
 
@@ -389,71 +431,9 @@ public final class AgentRuntime {
 		return message == null || message.isBlank() ? current.toString() : message;
 	}
 
-	private List<AgentImageAttachment> captureInitialSandboxIsometric(MinecraftServer server, UUID playerId, AgentRunLogger runLog) throws Exception {
-		CompletableFuture<GpuCaptureResultPayload> future = new CompletableFuture<>();
-		server.execute(() -> {
-			try {
-				ServerPlayer player = server.getPlayerList().getPlayer(playerId);
-				if (player == null) {
-					future.completeExceptionally(new IllegalStateException("Player is no longer online."));
-					return;
-				}
-				SandboxSession sandbox = SandboxSessions.get(player);
-				if (!sandbox.hasCompleteBounds()) {
-					future.completeExceptionally(new IllegalStateException("Initial sandbox isometric capture requires a complete MineAgent sandbox."));
-					return;
-				}
-				GpuCaptureRequestPayload request = new GpuCaptureRequestPayload(
-						0,
-						"sandbox_isometric",
-						512,
-						512,
-						60.0D,
-						0.0D,
-						0.0D,
-						0.0D,
-						0.0F,
-						0.0F,
-						sandbox.min(),
-						sandbox.max());
-				MineAgentNetworking.requestClientGpuCaptureForAgent(player, request)
-						.whenComplete((payload, throwable) -> {
-							if (throwable != null) {
-								future.completeExceptionally(throwable);
-							} else {
-								future.complete(payload);
-							}
-						});
-			} catch (Exception exception) {
-				future.completeExceptionally(exception);
-			}
-		});
-
-		GpuCaptureResultPayload payload;
-		try {
-			payload = future.get(150, TimeUnit.SECONDS);
-		} catch (TimeoutException exception) {
-			throw new IllegalStateException("Initial sandbox isometric capture timed out after 150 seconds.", exception);
-		}
-		if (!payload.ok()) {
-			throw new IllegalStateException("Initial sandbox isometric capture failed: " + payload.message());
-		}
-
-		List<AgentImageAttachment> images = imageAttachments(payload, "initial_sandbox_isometric");
-		JsonObject data = gpuCaptureResult(payload, List.of());
-		data.addProperty("attached_image_count", images.size());
-		data.add("attached_images", attachedImageData(images));
-		runLog.event("initial_sandbox_isometric_capture", data);
-		if (images.isEmpty()) {
-			throw new IllegalStateException("Initial sandbox isometric capture produced no server-readable local image files.");
-		}
-		sendDetail(server, playerId, "ui", "MineAgent attached initial sandbox isometric context to the first model request.", "Attached " + images.size() + " image(s) from " + payload.localFiles());
-		return images;
-	}
-
 	private String collectInitialPromptContext(MinecraftServer server, UUID playerId, AgentCredentials credentials, List<AgentTool> tools, List<MineAgentMcpResource> resources, List<AgentImageAttachment> initialImages) throws Exception {
 		CompletableFuture<String> future = new CompletableFuture<>();
-		server.execute(() -> {
+		dispatchServerTask(server, future, () -> {
 			try {
 				ServerPlayer player = server.getPlayerList().getPlayer(playerId);
 				if (player == null) {
@@ -467,7 +447,7 @@ public final class AgentRuntime {
 			}
 		});
 		try {
-			return future.get(12, TimeUnit.SECONDS);
+			return ServerTasks.await(future, 12);
 		} catch (TimeoutException exception) {
 			throw new IllegalStateException("Timed out while collecting initial MineAgent prompt context.", exception);
 		}
@@ -479,27 +459,36 @@ public final class AgentRuntime {
 		}
 		BatchValidation validation = validateBatch(toolsByName, calls);
 		if (!validation.ok()) {
-			runLog.event("batch_policy_rejection", batchRejectionData(validation));
+			if (runLog != null) runLog.event("batch_policy_rejection", batchRejectionData(validation));
 			sendDetail(server, playerId, "error", "MineAgent rejected this tool batch before executing edits.", validation.message());
 		}
 
 		List<AgentToolResult> results = new ArrayList<>();
 		String failedNonQueryTool = null;
-		boolean clientWorldMayNeedSettlement = false;
+		boolean clientWorldMayNeedSettlement = Boolean.TRUE.equals(externalWorldMayNeedSettlement.get(playerId));
 		for (AgentToolCall call : calls) {
-			runLog.event("tool_call", toolCallData(call));
+			RunningAgent running = executingAgent.get();
+			if (running != null && !executionCancelled() && running.completedSteps() > 0
+					&& running.completedSteps() % APPROVAL_SEGMENT_STEPS == 0
+					&& !waitForContinuation(server, playerId, running, running.completedSteps())) {
+				running.cancel();
+			}
+			if (runLog != null) runLog.event("tool_call", toolCallData(call));
 			sendDetail(server, playerId, "tool", "Calling tool: " + call.name(), pretty(call.arguments()));
 
 			AgentToolResult result;
-			if (!validation.ok() && (!validation.allowQueries() || !isQueryTool(toolsByName, call))) {
+			if (executionCancelled()) {
+				result = AgentToolResult.error(call, "Skipped because this MineAgent run was stopped.");
+			} else if (!validation.ok() && (!validation.allowQueries() || !isQueryTool(toolsByName, call))) {
 				result = AgentToolResult.error(call, "Batch rejected by MineAgent policy before execution: " + validation.message());
-			} else if (failedNonQueryTool != null && !isQueryTool(toolsByName, call) && !isHostStateTool(call.name())) {
+			} else if (failedNonQueryTool != null && !isQueryTool(toolsByName, call)) {
 				result = AgentToolResult.error(call, "Skipped because previous non-query operation failed in this batch: " + failedNonQueryTool + ". Query tools may still run, but edit/capture/session-changing calls after a failure are not executed.");
 			} else if (clientWorldMayNeedSettlement && requiresSettledClientWorldBeforeCall(toolsByName, call)) {
 				ClientSyncResult sync = waitForClientWorldSettlement(server, playerId, call, runLog);
 				clientWorldMayNeedSettlement = !sync.ok();
-				if (!sync.ok() && isCaptureTool(call.name())) {
-					result = AgentToolResult.error(call, "Skipped capture because the client did not confirm that prior block edits were received/render-settled: " + sync.message());
+				if (sync.ok()) externalWorldMayNeedSettlement.remove(playerId);
+				if (!sync.ok()) {
+					result = AgentToolResult.error(call, "Skipped observation because the client did not confirm that prior block edits were received/render-settled: " + sync.message());
 				} else {
 					result = executeToolCall(server, playerId, registryAccess, toolsByName, call);
 				}
@@ -507,12 +496,12 @@ public final class AgentRuntime {
 				result = executeToolCall(server, playerId, registryAccess, toolsByName, call);
 			}
 
-			runLog.event("tool_result", toolResultData(result));
+			if (runLog != null) runLog.event("tool_result", toolResultData(result));
 			rememberVirtualCameraContext(playerId, result);
 			if (result.ok() && isWorldChangingTool(call.name())) {
 				clientWorldMayNeedSettlement = true;
 			}
-			if (!result.ok() && failedNonQueryTool == null && !isQueryTool(toolsByName, call) && !isHostStateTool(call.name())) {
+			if (!result.ok() && failedNonQueryTool == null && !isQueryTool(toolsByName, call)) {
 				failedNonQueryTool = call.name();
 			}
 			sendDetail(
@@ -522,13 +511,15 @@ public final class AgentRuntime {
 					"Tool " + (result.ok() ? "completed: " : "failed: ") + call.name(),
 					toolResultUiDetail(result));
 			results.add(result);
+			if (running != null) {
+				running.setCompletedSteps(running.completedSteps() + 1);
+			}
 		}
+		if (clientWorldMayNeedSettlement || Boolean.TRUE.equals(externalWorldMayNeedSettlement.get(playerId))) externalWorldMayNeedSettlement.put(playerId, Boolean.TRUE);
 		return List.copyOf(results);
 	}
 
-	public AgentToolResult executeExternalMcpToolCall(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess, String toolName, JsonObject arguments) {
-		MineAgentMcpRegistry registry = MineAgentMcpRegistry.create(registryAccess);
-		Map<String, AgentTool> toolsByName = index(registry.tools());
+	public AgentToolResult executeExternalMcpToolCall(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess, Map<String, AgentTool> toolsByName, String toolName, JsonObject arguments) {
 		JsonObject safeArguments = arguments == null ? new JsonObject() : arguments.deepCopy();
 		AgentToolCall call = new AgentToolCall("mcp-" + UUID.randomUUID(), toolName, safeArguments);
 		if (!toolsByName.containsKey(call.name())) {
@@ -546,10 +537,8 @@ public final class AgentRuntime {
 			if (sync.ok()) {
 				externalWorldMayNeedSettlement.remove(playerId);
 				result = executeToolCall(server, playerId, registryAccess, toolsByName, call);
-			} else if (isCaptureTool(call.name())) {
-				result = AgentToolResult.error(call, "Skipped capture because the client did not confirm that prior block edits were received/render-settled: " + sync.message());
 			} else {
-				result = executeToolCall(server, playerId, registryAccess, toolsByName, call);
+				result = AgentToolResult.error(call, "Skipped observation because the client did not confirm that prior block edits were received/render-settled: " + sync.message());
 			}
 		} else {
 			result = executeToolCall(server, playerId, registryAccess, toolsByName, call);
@@ -578,6 +567,10 @@ public final class AgentRuntime {
 	}
 
 	private static BatchValidation validateBatch(Map<String, AgentTool> toolsByName, List<AgentToolCall> calls) {
+        if (calls.stream().anyMatch(c -> PythonTools.EXECUTE.equals(c.name()))) {
+            return calls.size()==1 && toolsByName.containsKey(PythonTools.EXECUTE) ? BatchValidation.success()
+                : BatchValidation.error(false,"mineagent_python_execute must be the only call in its batch; captures are inserted into its expanded plan automatically.");
+        }
 		int queryCalls = 0;
 		int operations = 0;
 		for (AgentToolCall call : calls) {
@@ -634,28 +627,24 @@ public final class AgentRuntime {
 		return AgentToolMetadata.forName(toolName).countedOperation();
 	}
 
-	private static boolean isHostStateTool(String toolName) {
-		return AgentHostToolRegistry.UPDATE_PLAN_TOOL.equals(toolName);
-	}
-
 	private static boolean isWorldChangingTool(String toolName) {
 		return AgentToolMetadata.forName(toolName).worldChanging();
 	}
 
 	private void rememberVirtualCameraContext(UUID playerId, AgentToolResult result) {
-		if (result.ok() && MineAgentToolRegistry.CLIENT_VIRTUAL_CAMERA_TOOL.equals(result.toolName())) {
+		if (result.ok() && (MineAgentToolRegistry.CLIENT_VIRTUAL_CAMERA_TOOL.equals(result.toolName()) || MineAgentToolRegistry.CLIENT_ORTHOGRAPHIC_TOOL.equals(result.toolName()) || MineAgentToolRegistry.CLIENT_DEPTH_TOOL.equals(result.toolName()))) {
 			virtualCameraContextAvailable.put(playerId, Boolean.TRUE);
 		}
 	}
 
 	private static boolean requiresSettledClientWorldBeforeCall(Map<String, AgentTool> toolsByName, AgentToolCall call) {
-		return isCaptureTool(call.name()) || isQueryTool(toolsByName, call);
+		return PythonTools.EXECUTE.equals(call.name()) || isCaptureTool(call.name()) || isQueryTool(toolsByName, call);
 	}
 
 	private static String captureToolNames() {
 		return MineAgentToolRegistry.CLIENT_RAYCAST_TOOL + ", "
 				+ MineAgentToolRegistry.CLIENT_VIRTUAL_CAMERA_TOOL + ", or "
-				+ MineAgentToolRegistry.CLIENT_SANDBOX_ISOMETRIC_TOOL;
+				+ MineAgentToolRegistry.CLIENT_ORTHOGRAPHIC_TOOL + ", " + MineAgentToolRegistry.CLIENT_DEPTH_TOOL + ", or " + MineAgentToolRegistry.CLIENT_SECTION_TOOL;
 	}
 
 	private ClientSyncResult waitForClientWorldSettlement(MinecraftServer server, UUID playerId, AgentToolCall call, AgentRunLogger runLog) {
@@ -667,7 +656,7 @@ public final class AgentRuntime {
 				"MineAgent is waiting for the client to process prior block updates and a short render-tick buffer before running this observation/query.");
 
 		CompletableFuture<ClientSyncResult> future = new CompletableFuture<>();
-		server.execute(() -> {
+		dispatchServerTask(server, future, () -> {
 			ServerPlayer player = server.getPlayerList().getPlayer(playerId);
 			if (player == null) {
 				future.complete(new ClientSyncResult(false, "Player is no longer online."));
@@ -689,7 +678,7 @@ public final class AgentRuntime {
 
 		ClientSyncResult result;
 		try {
-			result = future.get(12, TimeUnit.SECONDS);
+			result = ServerTasks.await(future, 12);
 		} catch (TimeoutException exception) {
 			result = new ClientSyncResult(false, "Timed out after 12 seconds while waiting for client sync.");
 		} catch (Exception exception) {
@@ -712,15 +701,20 @@ public final class AgentRuntime {
 	}
 
 	private AgentToolResult executeToolCall(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess, Map<String, AgentTool> toolsByName, AgentToolCall call, int sandboxExpansionRetries) {
+		if (executionCancelled()) {
+			return AgentToolResult.error(call, "Skipped because this MineAgent run was stopped.");
+		}
 		AgentTool tool = toolsByName.get(call.name());
 		if (tool == null) {
 			return AgentToolResult.error(call, "Unknown MineAgent tool: " + call.name());
 		}
+        if (PythonTools.EXECUTE.equals(call.name())) return executePythonTool(server,playerId,registryAccess,toolsByName,call);
 		if (MineAgentToolRegistry.CLIENT_RAYCAST_TOOL.equals(call.name())) {
 			return executeClientRaycastTool(server, playerId, call);
 		}
 		if (MineAgentToolRegistry.CLIENT_VIRTUAL_CAMERA_TOOL.equals(call.name())
-				|| MineAgentToolRegistry.CLIENT_SANDBOX_ISOMETRIC_TOOL.equals(call.name())) {
+				|| MineAgentToolRegistry.CLIENT_ORTHOGRAPHIC_TOOL.equals(call.name())
+                || MineAgentToolRegistry.CLIENT_DEPTH_TOOL.equals(call.name()) || MineAgentToolRegistry.CLIENT_SECTION_TOOL.equals(call.name())) {
 			return executeClientGpuCaptureTool(server, playerId, call);
 		}
 		if (MineAgentToolRegistry.STRUCTURE_COMPARE_BBOXES_TOOL.equals(call.name())) {
@@ -728,7 +722,7 @@ public final class AgentRuntime {
 		}
 
 		CompletableFuture<AgentToolResult> future = new CompletableFuture<>();
-		server.execute(() -> {
+		dispatchServerTask(server, future, () -> {
 			try {
 				ServerPlayer player = server.getPlayerList().getPlayer(playerId);
 				if (player == null) {
@@ -755,7 +749,7 @@ public final class AgentRuntime {
 		});
 
 		try {
-			return future.get(120, TimeUnit.SECONDS);
+			return ServerTasks.await(future, 120);
 		} catch (ExecutionException exception) {
 			if (exception.getCause() instanceof SandboxExpansionRequiredException expansion) {
 				if (sandboxExpansionRetries >= 4) {
@@ -774,6 +768,32 @@ public final class AgentRuntime {
 			return AgentToolResult.error(call, exception.getMessage());
 		}
 	}
+
+    private AgentToolResult executePythonTool(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess, Map<String,AgentTool> toolsByName, AgentToolCall call) {
+        try {
+            PythonTools.validateRequest(call.arguments());
+            JsonObject read=call.arguments().has("read_bounds")?call.arguments().getAsJsonObject("read_bounds"):new JsonObject();
+            AgentToolResult snapshot=executeToolCall(server,playerId,registryAccess,toolsByName,new AgentToolCall(call.id()+"-snapshot",PythonTools.SNAPSHOT,read));
+            if(!snapshot.ok())return AgentToolResult.error(call,"Python snapshot failed: "+snapshot.content());
+            JsonObject request=call.arguments().deepCopy();request.add("context",snapshot.content());
+            JsonObject plan=PythonProcess.run(request);
+            boolean preview=call.arguments().has("preview")&&call.arguments().get("preview").getAsBoolean();
+            List<AgentToolCall> expanded=PythonTools.expand(plan,toolsByName,call.id(),call.arguments().getAsJsonObject("capture"),preview);
+            JsonObject content=plan.deepCopy();content.remove("ok");
+            content.addProperty("planned_operations",plan.getAsJsonArray("operations").size());
+            if(snapshot.content().has("warnings"))content.getAsJsonArray("warnings").addAll(snapshot.content().getAsJsonArray("warnings"));
+            content.addProperty("preview",preview);
+            if(preview)return AgentToolResult.fromOutput(call,AgentToolOutput.ok(content));
+            if(executionCancelled())return AgentToolResult.error(call,"Python plan cancelled before execution; no edits applied.");
+            List<AgentToolResult> results=executeToolCalls(server,playerId,registryAccess,toolsByName,expanded,null);
+            JsonArray outputs=new JsonArray();List<AgentImageAttachment> images=new ArrayList<>();boolean ok=true;
+            for(AgentToolResult result:results) { outputs.add(JsonParser.parseString(result.outputJson()));images.addAll(result.images());ok &= result.ok(); }
+            content.remove("operations");content.add("results",outputs);
+            if(!ok)content.addProperty("error","Python plan execution failed; earlier successful operations remain applied and individually undoable. Inspect results before retrying.");
+            return new AgentToolResult(call.id(),call.name(),ok,content,images);
+        } catch(InterruptedException e) { Thread.currentThread().interrupt();return AgentToolResult.error(call,"Python worker interrupted; no script edits applied."); }
+        catch(Exception e) { return AgentToolResult.error(call,e.getMessage()); }
+    }
 
 	private AgentToolResult executeStructureCompareBboxesTool(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess, AgentToolCall call) {
 		if (!Boolean.TRUE.equals(virtualCameraContextAvailable.get(playerId))) {
@@ -799,12 +819,12 @@ public final class AgentRuntime {
 		if (server.isSameThread()) {
 			snapshotTask.run();
 		} else {
-			server.execute(snapshotTask);
+			dispatchServerTask(server, snapshotFuture, snapshotTask);
 		}
 
 		MineAgentToolRegistry.StructureCompareSnapshot snapshot;
 		try {
-			snapshot = snapshotFuture.get(12, TimeUnit.SECONDS);
+			snapshot = ServerTasks.await(snapshotFuture, 12);
 		} catch (TimeoutException exception) {
 			return AgentToolResult.error(call, "Structure bbox snapshot timed out after 12 seconds.");
 		} catch (Exception exception) {
@@ -812,11 +832,10 @@ public final class AgentRuntime {
 			return AgentToolResult.error(call, cause.getMessage());
 		}
 
-		CompletableFuture<AgentToolOutput> compareFuture = CompletableFuture.supplyAsync(
-				() -> MineAgentToolRegistry.finishStructureCompareBboxes(snapshot),
-				executor);
+		Future<AgentToolOutput> compareFuture = executor.submit(
+				() -> MineAgentToolRegistry.finishStructureCompareBboxes(snapshot));
 		try {
-			return AgentToolResult.fromOutput(call, compareFuture.get(120, TimeUnit.SECONDS));
+			return AgentToolResult.fromOutput(call, ServerTasks.await(compareFuture, 120));
 		} catch (TimeoutException exception) {
 			return AgentToolResult.error(call, "Structure bbox comparison timed out after 120 seconds.");
 		} catch (Exception exception) {
@@ -826,7 +845,7 @@ public final class AgentRuntime {
 	}
 
 	private static void handleSandboxExpansionPolicy(ServerLevel level, SandboxSession sandbox, BlockPos requestedMin, BlockPos requestedMax, String operation, List<String> warnings) {
-		if (sandbox.permissionMode() == SandboxPermissionMode.STRICT) {
+		if (sandbox.isFullAccess() || sandbox.permissionMode() == SandboxPermissionMode.STRICT) {
 			return;
 		}
 
@@ -882,7 +901,7 @@ public final class AgentRuntime {
 			previous.future().complete(false);
 		}
 
-		server.execute(() -> {
+		dispatchServerTask(server, approval, () -> {
 			ServerPlayer player = server.getPlayerList().getPlayer(playerId);
 			if (player == null) {
 				pendingSandboxExpansions.remove(playerId, pending);
@@ -896,26 +915,21 @@ public final class AgentRuntime {
 			for (BlockPos pos : pending.blockingPositions()) {
 				MineAgentNetworking.showAgentEditBounds(player, pos, pos, "non-air expansion blocker", "blocking");
 			}
-			MineAgentNetworking.sendAgentLog(player, "warn", "MineAgent needs sandbox expansion approval for " + pending.operation() + ". Open //mineagent and choose Expand Sandbox or Reject.", pending.summary());
+			MineAgentNetworking.sendAgentLog(player, "warn", "MineAgent needs sandbox expansion approval for " + pending.operation() + ". Open //mineagent web and choose Expand Sandbox or Reject.", pending.summary());
 			MineAgentNetworking.sendAgentState(player);
 		});
 
 		try {
-			boolean approved = Boolean.TRUE.equals(approval.get(10, TimeUnit.MINUTES));
+			boolean approved = Boolean.TRUE.equals(ServerTasks.await(approval, 600));
 			if (approved) {
 				return new SandboxExpansionDecision(true, "Sandbox expansion approved.");
 			}
 			return new SandboxExpansionDecision(false, "Sandbox expansion rejected by the player for " + expansion.operation() + ".");
 		} catch (TimeoutException exception) {
 			pendingSandboxExpansions.remove(playerId, pending);
-			server.execute(() -> {
-				ServerPlayer player = server.getPlayerList().getPlayer(playerId);
-				if (player != null) {
-					MineAgentNetworking.clearAgentEditBounds(player);
-					MineAgentNetworking.sendAgentLog(player, "warn", "Sandbox expansion approval timed out for " + expansion.operation() + ".");
-					MineAgentNetworking.sendAgentState(player);
-				}
-			});
+			clearEditBounds(server, playerId);
+			send(server, playerId, "warn", "Sandbox expansion approval timed out for " + expansion.operation() + ".");
+			sendState(server, playerId);
 			return new SandboxExpansionDecision(false, "Sandbox expansion approval timed out for " + expansion.operation() + ".");
 		} catch (InterruptedException exception) {
 			Thread.currentThread().interrupt();
@@ -1014,7 +1028,7 @@ public final class AgentRuntime {
 		double fovDegrees = parseAllowedInt(call.arguments(), "fov_degrees", 75, new int[] { 45, 60, 75, 90 }, warnings);
 
 		CompletableFuture<AgentToolResult> future = new CompletableFuture<>();
-		server.execute(() -> {
+		dispatchServerTask(server, future, () -> {
 			try {
 				ServerPlayer player = server.getPlayerList().getPlayer(playerId);
 				if (player == null) {
@@ -1045,7 +1059,7 @@ public final class AgentRuntime {
 		});
 
 		try {
-			return future.get(120, TimeUnit.SECONDS);
+			return ServerTasks.await(future, 120);
 		} catch (TimeoutException exception) {
 			return AgentToolResult.error(call, "Client raycast timed out after 120 seconds.");
 		} catch (Exception exception) {
@@ -1058,15 +1072,20 @@ public final class AgentRuntime {
 		int width = parseClampedInt(call.arguments(), "width", 512, 256, 1920, warnings);
 		int height = parseClampedInt(call.arguments(), "height", 512, 256, 1080, warnings);
 		double fovDegrees = parseClampedDouble(call.arguments(), "fov_degrees", 60.0D, 30.0D, 90.0D, warnings);
-		boolean isometric = MineAgentToolRegistry.CLIENT_SANDBOX_ISOMETRIC_TOOL.equals(call.name());
-		double cameraX = isometric ? 0.0D : parseDouble(call.arguments(), "x", 0.0D, warnings);
-		double cameraY = isometric ? 0.0D : parseDouble(call.arguments(), "y", 0.0D, warnings);
-		double cameraZ = isometric ? 0.0D : parseDouble(call.arguments(), "z", 0.0D, warnings);
-		float yaw = isometric ? 0.0F : (float) parseDouble(call.arguments(), "yaw_degrees", 0.0D, warnings);
-		float pitch = isometric ? 0.0F : (float) parseClampedDouble(call.arguments(), "pitch_degrees", 0.0D, -90.0D, 90.0D, warnings);
+		boolean section = MineAgentToolRegistry.CLIENT_SECTION_TOOL.equals(call.name());
+        boolean orthographic = section || MineAgentToolRegistry.CLIENT_DEPTH_TOOL.equals(call.name()) || MineAgentToolRegistry.CLIENT_ORTHOGRAPHIC_TOOL.equals(call.name());
+		if (orthographic) {
+			try { com.tico.mineagent.capture.CaptureChannels.validateCamera(call.arguments(), section); }
+			catch (IllegalArgumentException error) { return AgentToolResult.error(call, error.getMessage()); }
+		}
+		double cameraX = orthographic ? 0.0D : parseDouble(call.arguments(), "x", 0.0D, warnings);
+		double cameraY = orthographic ? 0.0D : parseDouble(call.arguments(), "y", 0.0D, warnings);
+		double cameraZ = orthographic ? 0.0D : parseDouble(call.arguments(), "z", 0.0D, warnings);
+		float yaw = (float) (parseDouble(call.arguments(), "yaw_degrees", 0.0D, warnings) % 360.0D);
+		float pitch = (float) parseClampedDouble(call.arguments(), "pitch_degrees", 0.0D, -90.0D, 90.0D, warnings);
 
 		CompletableFuture<AgentToolResult> future = new CompletableFuture<>();
-		server.execute(() -> {
+		dispatchServerTask(server, future, () -> {
 			try {
 				ServerPlayer player = server.getPlayerList().getPlayer(playerId);
 				if (player == null) {
@@ -1074,24 +1093,15 @@ public final class AgentRuntime {
 					return;
 				}
 				SandboxSession sandbox = SandboxSessions.get(player);
-				if (isometric && !sandbox.hasCompleteBounds()) {
-					future.complete(AgentToolResult.error(call, "Sandbox isometric capture requires a complete MineAgent sandbox."));
-					return;
-				}
-
-				GpuCaptureRequestPayload request = new GpuCaptureRequestPayload(
-						0,
-						isometric ? "sandbox_isometric" : "virtual_camera",
-						width,
-						height,
-						fovDegrees,
-						cameraX,
-						cameraY,
-						cameraZ,
-						yaw,
-						pitch,
-						isometric ? sandbox.min() : BlockPos.ZERO,
-						isometric ? sandbox.max() : BlockPos.ZERO);
+                BlockPos target = orthographic ? com.tico.mineagent.geometry.GeometryParameterParser.parseBlockPos(
+                        player.blockPosition(), sandbox, call.arguments().get("target").getAsString()).pos() : BlockPos.ZERO;
+                GpuCaptureRequestPayload request = new GpuCaptureRequestPayload(0,
+                        orthographic ? "orthographic" : "virtual_camera", width, height, fovDegrees,
+                        orthographic ? target.getX() + 0.5 : cameraX,
+                        orthographic ? target.getY() + 0.5 : cameraY,
+                        orthographic ? target.getZ() + 0.5 : cameraZ,
+                        yaw, pitch, orthographic ? call.arguments().get("view_height").getAsDouble() : 0,
+                        com.tico.mineagent.capture.CaptureRequests.options(player,call.arguments(),section,MineAgentToolRegistry.CLIENT_DEPTH_TOOL.equals(call.name())).toString());
 				CompletableFuture<GpuCaptureResultPayload> capture = MineAgentNetworking.requestClientGpuCaptureForAgent(player, request);
 				capture.whenComplete((payload, throwable) -> {
 					if (throwable != null) {
@@ -1102,7 +1112,7 @@ public final class AgentRuntime {
 						future.complete(AgentToolResult.error(call, payload.message()));
 						return;
 					}
-					future.complete(AgentToolResult.fromOutput(call, AgentToolOutput.ok(gpuCaptureResult(payload, warnings)), imageAttachments(payload, payload.captureType())));
+					future.complete(AgentToolResult.fromOutput(call, AgentToolOutput.ok(gpuCaptureResult(payload, request, warnings)), imageAttachments(payload, payload.captureType())));
 				});
 			} catch (Exception exception) {
 				future.complete(AgentToolResult.error(call, exception.getMessage()));
@@ -1110,7 +1120,7 @@ public final class AgentRuntime {
 		});
 
 		try {
-			return future.get(150, TimeUnit.SECONDS);
+			return ServerTasks.await(future, 150);
 		} catch (TimeoutException exception) {
 			return AgentToolResult.error(call, "Client GPU capture timed out after 150 seconds.");
 		} catch (Exception exception) {
@@ -1468,12 +1478,25 @@ public final class AgentRuntime {
 		return content;
 	}
 
-	private static JsonObject gpuCaptureResult(GpuCaptureResultPayload payload, List<String> warnings) {
+	private static JsonObject gpuCaptureResult(GpuCaptureResultPayload payload, GpuCaptureRequestPayload request, List<String> warnings) {
 		JsonObject content = new JsonObject();
 		content.addProperty("type", payload.captureType());
 		content.addProperty("width", payload.width());
 		content.addProperty("height", payload.height());
-		content.addProperty("fov_degrees", payload.fovDegrees());
+		if (GpuCaptureRequestPayload.ORTHOGRAPHIC.equals(request.captureType())) {
+            content.addProperty("projection", "orthographic");
+            JsonObject target = new JsonObject();
+            target.addProperty("x", request.cameraX());
+            target.addProperty("y", request.cameraY());
+            target.addProperty("z", request.cameraZ());
+            content.add("target_center", target);
+            content.addProperty("view_height", request.viewHeight());
+        } else {
+            content.addProperty("projection", "perspective");
+            content.addProperty("fov_degrees", payload.fovDegrees());
+        }
+        content.addProperty("yaw_degrees", request.yawDegrees());
+        content.addProperty("pitch_degrees", request.pitchDegrees());
 		content.addProperty("duration_ms", payload.durationMillis());
 		content.addProperty("image_count", payload.imageCount());
 		content.addProperty("image_labels", payload.labels());
@@ -1486,9 +1509,13 @@ public final class AgentRuntime {
 			warningArray.add(warning);
 		}
 		content.add("warnings", warningArray);
+        JsonObject metadata = com.google.gson.JsonParser.parseString(payload.metadataJson()).getAsJsonObject();
+        content.add("capture_metadata", metadata);
+        if (metadata.has("warnings")) for (com.google.gson.JsonElement warning : metadata.getAsJsonArray("warnings")) warningArray.add(warning);
 		JsonArray notes = new JsonArray();
-		notes.add("GPU capture images are ordinary rendered screenshots, not raycast multi-channel data.");
-		notes.add("GPU capture suppresses MineAgent sandbox/edit-bound overlays and vanilla targeting outline, then applies temporary night-vision normalization before restoring client state.");
+        if (metadata.has("notes")) for (com.google.gson.JsonElement note : metadata.getAsJsonArray("notes")) notes.add(note);
+		notes.add("Color is a rendered screenshot. Optional depth is sampled from a GPU depth attachment; it is not CPU raycast perception.");
+		notes.add(request.options().has("section") ? "Section uses a private model mesh, normalized model shading, and private targets; no world or player mesh edits." : "GPU capture suppresses overlays and targeting outline, with temporary night-vision normalization and restored client state.");
 		notes.add("GPU capture images are attached to the next model request as PNG image inputs when the provider accepts image content.");
 		content.add("notes", notes);
 		return content;
@@ -1530,7 +1557,11 @@ public final class AgentRuntime {
 	}
 
 	private static void sendDetail(MinecraftServer server, UUID playerId, String level, String message, String detail) {
+		RunningAgent owner = INSTANCE.executingAgent.get();
 		server.execute(() -> {
+			if (owner != null && INSTANCE.runningAgents.get(playerId) != owner) {
+				return;
+			}
 			ServerPlayer player = server.getPlayerList().getPlayer(playerId);
 			if (player != null) {
 				MineAgentNetworking.sendAgentLog(player, level, message, detail);
@@ -1539,7 +1570,11 @@ public final class AgentRuntime {
 	}
 
 	private static void sendState(MinecraftServer server, UUID playerId) {
+		RunningAgent owner = INSTANCE.executingAgent.get();
 		server.execute(() -> {
+			if (owner != null && INSTANCE.runningAgents.get(playerId) != owner) {
+				return;
+			}
 			ServerPlayer player = server.getPlayerList().getPlayer(playerId);
 			if (player != null) {
 				MineAgentNetworking.sendAgentState(player);
@@ -1548,7 +1583,11 @@ public final class AgentRuntime {
 	}
 
 	private static void clearEditBounds(MinecraftServer server, UUID playerId) {
+		RunningAgent owner = INSTANCE.executingAgent.get();
 		server.execute(() -> {
+			if (owner != null && INSTANCE.runningAgents.get(playerId) != owner) {
+				return;
+			}
 			ServerPlayer player = server.getPlayerList().getPlayer(playerId);
 			if (player != null) {
 				MineAgentNetworking.clearAgentEditBounds(player);
@@ -1585,7 +1624,8 @@ public final class AgentRuntime {
 		private final AtomicBoolean awaitingApproval = new AtomicBoolean();
 		private volatile CompletableFuture<Boolean> approval;
 		private volatile int completedSteps;
-		private Future<?> task;
+		private volatile Future<?> task;
+		private volatile AgentRunLogger runLog;
 
 		private RunningAgent(UUID playerId, AgentProviderType provider, String model) {
 			this.playerId = playerId;
@@ -1644,10 +1684,17 @@ public final class AgentRuntime {
 
 		private void attachTask(Future<?> task) {
 			this.task = task;
+			if (cancelled()) {
+				task.cancel(true);
+			}
 		}
 
 		private void cancel() {
 			cancelled.set(true);
+			if (runLog != null) {
+				runLog.finish("stopped", "Agent cancellation requested.");
+				runLog.close();
+			}
 			CompletableFuture<Boolean> currentApproval = approval;
 			if (currentApproval != null) {
 				currentApproval.complete(false);

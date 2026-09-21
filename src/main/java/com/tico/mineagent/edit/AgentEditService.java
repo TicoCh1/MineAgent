@@ -352,11 +352,7 @@ public final class AgentEditService {
 	}
 
 	private static boolean insideSandbox(SandboxSession sandbox, long x, long y, long z) {
-		BlockPos min = sandbox.editMin();
-		BlockPos max = sandbox.editMax();
-		return x >= min.getX() && x <= max.getX()
-				&& y >= min.getY() && y <= max.getY()
-				&& z >= min.getZ() && z <= max.getZ();
+		return sandbox.allowsEditPosition(x, y, z);
 	}
 
 	private static boolean insideWorld(ServerLevel level, long x, long y, long z) {

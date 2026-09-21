@@ -69,17 +69,35 @@ public final class SandboxSession {
 
 	public void setPermissionMode(SandboxPermissionMode permissionMode) {
 		this.permissionMode = permissionMode == null ? SandboxPermissionMode.STRICT : permissionMode;
+		if (isFullAccess()) clearPrototypeSandbox();
+	}
+
+	/** Explicit player-selected full mode bypasses spatial sandbox limits, never world or work budgets. */
+	public boolean isFullAccess() {
+		return permissionMode == SandboxPermissionMode.FULL;
+	}
+
+	public boolean canEdit() {
+		return isFullAccess() || hasCompleteBounds();
+	}
+
+	public boolean allowsEditPosition(long x, long y, long z) {
+		if (isFullAccess()) return true;
+		if (!hasCompleteBounds()) return false;
+		BlockPos min = editMin(), max = editMax();
+		return x >= min.getX() && x <= max.getX() && y >= min.getY() && y <= max.getY()
+				&& z >= min.getZ() && z <= max.getZ();
 	}
 
 	public void selectPrimary(BlockPos pos) {
 		clearPrototypeSandbox();
 		if (selectorType == SandboxSelectorType.EXTENDING_CUBOID) {
-			primary = pos;
-			secondary = pos;
+			primary = pos.immutable();
+			secondary = pos.immutable();
 			return;
 		}
 
-		primary = pos;
+		primary = pos.immutable();
 	}
 
 	public void selectSecondary(BlockPos pos) {
@@ -107,11 +125,17 @@ public final class SandboxSession {
 			return;
 		}
 
-		secondary = pos;
+		secondary = pos.immutable();
 	}
 
 	public boolean hasCompleteBounds() {
-		return primary != null && secondary != null;
+		return !isFullAccess() && primary != null && secondary != null;
+	}
+
+	public void clearBounds() {
+		primary = null;
+		secondary = null;
+		clearPrototypeSandbox();
 	}
 
 	public PrototypeSandbox createPrototypeSandbox(BlockPos first, BlockPos second) {
@@ -126,13 +150,13 @@ public final class SandboxSession {
 				Math.max(first.getX(), second.getX()),
 				Math.max(first.getY(), second.getY()),
 				Math.max(first.getZ(), second.getZ()));
-		int sizeX = max.getX() - min.getX() + 1;
-		int sizeY = max.getY() - min.getY() + 1;
-		int sizeZ = max.getZ() - min.getZ() + 1;
-		long volume = (long) sizeX * sizeY * sizeZ;
+		long sizeX = (long) max.getX() - min.getX() + 1;
+		long sizeY = (long) max.getY() - min.getY() + 1;
+		long sizeZ = (long) max.getZ() - min.getZ() + 1;
 		if (sizeX > MAX_PROTOTYPE_DIMENSION || sizeY > MAX_PROTOTYPE_DIMENSION || sizeZ > MAX_PROTOTYPE_DIMENSION) {
 			throw new IllegalArgumentException("Prototype sandbox dimensions must each be <= " + MAX_PROTOTYPE_DIMENSION + " blocks. Requested " + sizeX + "x" + sizeY + "x" + sizeZ + ".");
 		}
+		long volume = sizeX * sizeY * sizeZ;
 		if (volume > MAX_PROTOTYPE_VOLUME) {
 			throw new IllegalArgumentException("Prototype sandbox volume must be <= " + MAX_PROTOTYPE_VOLUME + " blocks. Requested " + volume + ".");
 		}
@@ -174,10 +198,12 @@ public final class SandboxSession {
 	}
 
 	public String editBoundaryName() {
+		if (isFullAccess()) return "full world access";
 		return hasPrototypeSandbox() ? "prototype sandbox" : "sandbox";
 	}
 
 	public String editBoundsSummary() {
+		if (isFullAccess()) return "unrestricted (Minecraft world limits only)";
 		BlockPos min = editMin();
 		BlockPos max = editMax();
 		return "(%d, %d, %d) -> (%d, %d, %d)".formatted(min.getX(), min.getY(), min.getZ(), max.getX(), max.getY(), max.getZ());
@@ -191,7 +217,7 @@ public final class SandboxSession {
 	}
 
 	public void setAnchor(String name, BlockPos pos) {
-		anchors.put(normalizeAnchorName(name), pos);
+		anchors.put(normalizeAnchorName(name), pos.immutable());
 	}
 
 	public BlockPos anchor(String name) {
@@ -365,17 +391,20 @@ public final class SandboxSession {
 	}
 
 	public void shift(List<Direction> directions, int amount) {
-		int x = 0;
-		int y = 0;
-		int z = 0;
+		long x = 0;
+		long y = 0;
+		long z = 0;
 		for (Direction direction : directions) {
 			x += direction.getStepX() * amount;
 			y += direction.getStepY() * amount;
 			z += direction.getStepZ() * amount;
 		}
 
-		BlockPos delta = new BlockPos(x, y, z);
-		setBounds(min().offset(delta), max().offset(delta));
+		BlockPos min = min();
+		BlockPos max = max();
+		setBounds(
+				new BlockPos(checkedCoordinate(min.getX() + x), checkedCoordinate(min.getY() + y), checkedCoordinate(min.getZ() + z)),
+				new BlockPos(checkedCoordinate(max.getX() + x), checkedCoordinate(max.getY() + y), checkedCoordinate(max.getZ() + z)));
 	}
 
 	public void outset(int amount, boolean horizontalOnly, boolean verticalOnly) {
@@ -403,6 +432,7 @@ public final class SandboxSession {
 	}
 
 	public String boundsSummary() {
+		if (isFullAccess()) return "disabled (full world access)";
 		if (!hasCompleteBounds()) {
 			return "incomplete";
 		}
@@ -419,14 +449,14 @@ public final class SandboxSession {
 	public SandboxStatePayload toPayload(boolean effectiveToolEnabled) {
 		boolean complete = hasCompleteBounds();
 		return new SandboxStatePayload(
-				effectiveToolEnabled,
+				effectiveToolEnabled && !isFullAccess(),
 				selectorType.id(),
 				complete,
 				complete ? min() : BlockPos.ZERO,
 				complete ? max() : BlockPos.ZERO,
-				primary != null,
+				!isFullAccess() && primary != null,
 				primary != null ? primary : BlockPos.ZERO,
-				secondary != null,
+				!isFullAccess() && secondary != null,
 				secondary != null ? secondary : BlockPos.ZERO);
 	}
 
@@ -465,21 +495,21 @@ public final class SandboxSession {
 		int maxZ = max.getZ();
 
 		if (x > 0) {
-			maxX += x;
+			maxX = checkedCoordinate((long) maxX + x);
 		} else if (x < 0) {
-			minX += x;
+			minX = checkedCoordinate((long) minX + x);
 		}
 
 		if (y > 0) {
-			maxY += y;
+			maxY = checkedCoordinate((long) maxY + y);
 		} else if (y < 0) {
-			minY += y;
+			minY = checkedCoordinate((long) minY + y);
 		}
 
 		if (z > 0) {
-			maxZ += z;
+			maxZ = checkedCoordinate((long) maxZ + z);
 		} else if (z < 0) {
-			minZ += z;
+			minZ = checkedCoordinate((long) minZ + z);
 		}
 
 		return new Bounds(new BlockPos(minX, minY, minZ), new BlockPos(maxX, maxY, maxZ));
@@ -496,21 +526,21 @@ public final class SandboxSession {
 		int maxZ = max.getZ();
 
 		if (x > 0) {
-			minX += x;
+			minX = checkedCoordinate((long) minX + x);
 		} else if (x < 0) {
-			maxX += x;
+			maxX = checkedCoordinate((long) maxX + x);
 		}
 
 		if (y > 0) {
-			minY += y;
+			minY = checkedCoordinate((long) minY + y);
 		} else if (y < 0) {
-			maxY += y;
+			maxY = checkedCoordinate((long) maxY + y);
 		}
 
 		if (z > 0) {
-			minZ += z;
+			minZ = checkedCoordinate((long) minZ + z);
 		} else if (z < 0) {
-			maxZ += z;
+			maxZ = checkedCoordinate((long) maxZ + z);
 		}
 
 		return new Bounds(new BlockPos(minX, minY, minZ), new BlockPos(maxX, maxY, maxZ));
@@ -526,6 +556,13 @@ public final class SandboxSession {
 		return new Direction[] { Direction.UP, Direction.DOWN, Direction.EAST, Direction.WEST, Direction.SOUTH, Direction.NORTH };
 	}
 
+	private static int checkedCoordinate(long value) {
+		if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE) {
+			throw new IllegalArgumentException("Sandbox transform exceeds integer block-coordinate range.");
+		}
+		return (int) value;
+	}
+
 	private static boolean inverts(BlockPos min, BlockPos max) {
 		return min.getX() > max.getX() || min.getY() > max.getY() || min.getZ() > max.getZ();
 	}
@@ -537,7 +574,11 @@ public final class SandboxSession {
 	}
 
 	private static String normalizeAnchorName(String name) {
-		return name.toLowerCase(Locale.ROOT);
+		String normalized = name == null ? "" : name.trim().toLowerCase(Locale.ROOT);
+		if (!normalized.matches("[a-z0-9_]+")) {
+			throw new IllegalArgumentException("Anchor name must use letters, digits, or underscore: " + name);
+		}
+		return normalized;
 	}
 
 	private record Bounds(BlockPos min, BlockPos max) {

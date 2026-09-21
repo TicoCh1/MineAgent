@@ -20,6 +20,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.storage.LevelResource;
 
 import com.tico.mineagent.sandbox.SandboxSession;
+import com.tico.mineagent.agent.AgentRuntime;
 
 public final class MineAgentProjectStore {
 	public static final String DEFAULT_PROJECT_ID = "default";
@@ -49,6 +50,9 @@ public final class MineAgentProjectStore {
 
 	public static JsonObject select(ServerPlayer player, SandboxSession sandbox, String rawProjectId, String rawTitle) throws IOException {
 		String projectId = normalizeProjectId(rawProjectId);
+		if (!projectId.equals(sandbox.activeProjectId()) && AgentRuntime.instance().isRunning(player)) {
+			throw new IllegalArgumentException("Stop the active MineAgent run before selecting a different project.");
+		}
 		Path root = projectRoot(player, projectId);
 		ensureProject(player, root, projectId, rawTitle);
 		sandbox.setActiveProjectId(projectId);
@@ -160,17 +164,20 @@ public final class MineAgentProjectStore {
 		Files.createDirectories(root.resolve("design").resolve("images"));
 		Path metadataPath = root.resolve("project.json");
 		JsonObject metadata = readMetadata(root);
+		JsonObject previous = metadata.deepCopy();
 		String now = Instant.now().toString();
 		if (!metadata.has("created_at")) {
 			metadata.addProperty("created_at", now);
 		}
-		metadata.addProperty("updated_at", now);
 		metadata.addProperty("id", projectId);
 		metadata.addProperty("title", safeTitle(rawTitle, stringOrDefault(metadata, "title", projectId)));
 		metadata.addProperty("player", player.getName().getString());
 		metadata.addProperty("player_uuid", player.getUUID().toString());
 		metadata.addProperty("schema_version", 1);
-		Files.writeString(metadataPath, GSON.toJson(metadata), StandardCharsets.UTF_8);
+		if (!metadata.equals(previous) || !metadata.has("updated_at")) {
+			metadata.addProperty("updated_at", now);
+			Files.writeString(metadataPath, GSON.toJson(metadata), StandardCharsets.UTF_8);
+		}
 	}
 
 	private static JsonObject readMetadata(Path root) {
@@ -220,7 +227,10 @@ public final class MineAgentProjectStore {
 	private static void writeActiveProject(ServerPlayer player, String projectId) throws IOException {
 		Path playerRoot = playerRoot(player);
 		Files.createDirectories(playerRoot);
-		Files.writeString(activeProjectPath(player), projectId, StandardCharsets.UTF_8);
+		Path path = activeProjectPath(player);
+		if (!Files.isRegularFile(path) || !Files.readString(path, StandardCharsets.UTF_8).equals(projectId)) {
+			Files.writeString(path, projectId, StandardCharsets.UTF_8);
+		}
 	}
 
 	private static Path activeProjectPath(ServerPlayer player) {

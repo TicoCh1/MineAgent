@@ -34,6 +34,25 @@ bin/
 
 run/
 
+# local runtime output and credentials
+logs/
+mineagent-logs/
+.env
+.env.*
+!.env.example
+!.env.template
+.secrets/
+credentials.json
+credentials*.json
+credentials*.properties
+secrets.json
+secrets*.properties
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+
 # java
 
 hs_err_*.log

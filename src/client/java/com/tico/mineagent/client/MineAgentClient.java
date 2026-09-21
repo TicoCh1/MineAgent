@@ -1,6 +1,7 @@
 package com.tico.mineagent.client;
 
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 
 import com.tico.mineagent.client.render.SandboxBoundaryRenderer;
 import com.tico.mineagent.client.state.ClientAgentEditBoundsState;
@@ -16,5 +17,12 @@ public class MineAgentClient implements ClientModInitializer {
 		ClientAgentEditBoundsState.registerReceiver();
 		ClientAgentUiState.registerReceivers();
 		SandboxBoundaryRenderer.register();
+		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+			com.tico.mineagent.client.capture.ClientGpuCapture.cancelPendingSections();
+			ClientDeferredTasks.reset();
+			ClientSandboxState.reset();
+			ClientAgentEditBoundsState.reset();
+			ClientAgentUiState.reset();
+		});
 	}
 }

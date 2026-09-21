@@ -5,7 +5,6 @@ import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.systems.RenderSystem;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
@@ -14,7 +13,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
 import net.minecraft.client.renderer.texture.DynamicTexture;
-import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
@@ -29,7 +27,7 @@ import com.tico.mineagent.network.GpuCaptureRequestPayload;
 
 public final class ClientGpuCapture {
 	public static final String TYPE_VIRTUAL_CAMERA = "virtual_camera";
-	public static final String TYPE_SANDBOX_ISOMETRIC = "sandbox_isometric";
+	public static final String TYPE_ORTHOGRAPHIC = "orthographic";
 	private static final AtomicInteger NEXT_TEXTURE_ID = new AtomicInteger();
 	private static final int MIN_WIDTH = 256;
 	private static final int MIN_HEIGHT = 256;
@@ -40,10 +38,14 @@ public final class ClientGpuCapture {
 	private ClientGpuCapture() {
 	}
 
+    public static void cancelPendingSections() {ClientSectionCapture.cancelPending();}
+
 	public static CompletableFuture<GpuCaptureImageSet> capture(GpuCaptureRequestPayload payload) {
 		CompletableFuture<GpuCaptureImageSet> future = new CompletableFuture<>();
 		Minecraft client = Minecraft.getInstance();
-		client.execute(() -> ClientDeferredTasks.afterClientTicks(CAPTURE_SETTLE_TICKS, () -> captureOnClient(client, payload, future)));
+		client.execute(() -> ClientDeferredTasks.afterClientTicks(CAPTURE_SETTLE_TICKS, () -> {
+            try {captureOnClient(client,payload,future);} catch(Throwable error) {future.completeExceptionally(error);}
+        }));
 		return future;
 	}
 
@@ -56,7 +58,7 @@ public final class ClientGpuCapture {
 	}
 
 	public static double clampFov(double fovDegrees) {
-		return Mth.clamp(fovDegrees <= 0.0D ? 60.0D : fovDegrees, 30.0D, 90.0D);
+		return Mth.clamp(!Double.isFinite(fovDegrees) || fovDegrees <= 0.0D ? 60.0D : fovDegrees, 30.0D, 90.0D);
 	}
 
 	private static void captureOnClient(Minecraft client, GpuCaptureRequestPayload payload, CompletableFuture<GpuCaptureImageSet> future) {
@@ -69,107 +71,113 @@ public final class ClientGpuCapture {
 		int height = clampHeight(payload.height());
 		float fov = (float) clampFov(payload.fovDegrees());
 		long started = System.nanoTime();
-		if (TYPE_SANDBOX_ISOMETRIC.equals(payload.captureType())) {
-			captureIsometric(client, payload.sandboxMin(), payload.sandboxMax(), width, height, fov)
-					.whenComplete((images, throwable) -> complete(future, payload.captureType(), width, height, fov, started, images, throwable));
-			return;
-		}
+        boolean orthographic = TYPE_ORTHOGRAPHIC.equals(payload.captureType());
+        Vec3 targetOrPosition = new Vec3(payload.cameraX(), payload.cameraY(), payload.cameraZ());
+        ClientGpuCaptureContext.CameraSpec spec = orthographic
+                ? new ClientGpuCaptureContext.CameraSpec(
+                    com.tico.mineagent.capture.OrthographicView.cameraPosition(targetOrPosition, payload.yawDegrees(), payload.pitchDegrees(), payload.viewHeight()),
+                    payload.yawDegrees(), payload.pitchDegrees(), fov, ClientGpuCaptureContext.ProjectionMode.ORTHOGRAPHIC,
+                    (float) (payload.viewHeight() / 2), (float) (payload.viewHeight() * 4 + 128))
+                : new ClientGpuCaptureContext.CameraSpec(targetOrPosition, payload.yawDegrees(), payload.pitchDegrees(), fov);
+        renderOne(client, payload, width, height, spec)
+                .whenComplete((bundle, throwable) -> {
+                    if (throwable != null) future.completeExceptionally(throwable);
+                    else future.complete(new GpuCaptureImageSet(payload.options().has("section")?"section":payload.captureType(),width,height,fov,
+                            Math.max(1,(System.nanoTime()-started)/1_000_000),bundle.images(),bundle.metadataJson()));
+                });
+    }
 
-		ClientGpuCaptureContext.CameraSpec spec = new ClientGpuCaptureContext.CameraSpec(
-				new Vec3(payload.cameraX(), payload.cameraY(), payload.cameraZ()),
-				payload.yawDegrees(),
-				payload.pitchDegrees(),
-				fov);
-		renderOne(client, TYPE_VIRTUAL_CAMERA, "camera", width, height, spec)
-				.whenComplete((image, throwable) -> {
-					List<GpuCaptureImageSet.Image> images = image == null ? List.of() : List.of(image);
-					complete(future, TYPE_VIRTUAL_CAMERA, width, height, fov, started, images, throwable);
-				});
-	}
-
-	private static CompletableFuture<List<GpuCaptureImageSet.Image>> captureIsometric(Minecraft client, BlockPos rawMin, BlockPos rawMax, int width, int height, float fov) {
-		BlockPos min = min(rawMin, rawMax);
-		BlockPos max = max(rawMin, rawMax);
-		Vec3 center = new Vec3(
-				(min.getX() + max.getX() + 1.0D) * 0.5D,
-				(min.getY() + max.getY() + 1.0D) * 0.5D,
-				(min.getZ() + max.getZ() + 1.0D) * 0.5D);
-		double sizeX = max.getX() - min.getX() + 1.0D;
-		double sizeY = max.getY() - min.getY() + 1.0D;
-		double sizeZ = max.getZ() - min.getZ() + 1.0D;
-		double radius = Math.max(1.0D, Math.sqrt(sizeX * sizeX + sizeY * sizeY + sizeZ * sizeZ) * 0.5D);
-		double distance = radius + 24.0D;
-		int[][] signs = new int[][] {
-				{ 1, 1, 1 },
-				{ 1, 1, -1 },
-				{ 1, -1, 1 },
-				{ 1, -1, -1 },
-				{ -1, 1, 1 },
-				{ -1, 1, -1 },
-				{ -1, -1, 1 },
-				{ -1, -1, -1 }
-		};
-
-		CompletableFuture<List<GpuCaptureImageSet.Image>> chain = CompletableFuture.completedFuture(new ArrayList<>());
-		for (int[] sign : signs) {
-			String label = label(sign);
-			Vec3 direction = new Vec3(sign[0], sign[1], sign[2]).normalize();
-			Vec3 cameraPosition = center.add(direction.scale(distance));
-			ClientGpuCaptureContext.CameraSpec spec = orthographicLookAt(cameraPosition, center, fov, min, max, width, height);
-			chain = chain.thenCompose(images -> renderOne(client, TYPE_SANDBOX_ISOMETRIC, label, width, height, spec)
-					.thenApply(image -> {
-						images.add(image);
-						return images;
-					}));
-		}
-		return chain.thenApply(List::copyOf);
-	}
-
-	private static CompletableFuture<GpuCaptureImageSet.Image> renderOne(Minecraft client, String type, String label, int width, int height, ClientGpuCaptureContext.CameraSpec spec) {
-		CompletableFuture<GpuCaptureImageSet.Image> future = new CompletableFuture<>();
-		RenderTarget target = null;
-		try {
-			target = new TextureTarget("MineAgent " + type + " " + label, width, height, true);
-			RenderSystem.getDevice().createCommandEncoder().clearColorAndDepthTextures(target.getColorTexture(), 0x00000000, target.getDepthTexture(), 1.0D);
-			HitResult oldHitResult = client.hitResult;
-			Entity oldCrosshairPickEntity = client.crosshairPickEntity;
-			MobEffectInstance oldNightVision = client.player.getEffect(MobEffects.NIGHT_VISION);
-			MobEffectInstance oldNightVisionCopy = oldNightVision == null ? null : new MobEffectInstance(oldNightVision);
-			client.hitResult = null;
-			client.crosshairPickEntity = null;
-			applyCaptureNightVision(client);
-			ClientGpuCaptureContext.begin(target, spec);
-			try {
-				client.gameRenderer.renderLevel(client.getDeltaTracker());
-			} finally {
-				ClientGpuCaptureContext.end();
-				client.hitResult = oldHitResult;
-				client.crosshairPickEntity = oldCrosshairPickEntity;
-				restoreNightVision(client, oldNightVisionCopy);
-			}
-
-			RenderTarget completedTarget = target;
-			Screenshot.takeScreenshot(completedTarget, image -> client.execute(() -> {
-				try {
-					String localFile = ClientCaptureLog.save(type, label, image);
-					ResourceLocation texture = register(client, type + "/" + label + "_" + NEXT_TEXTURE_ID.incrementAndGet(), image);
-					future.complete(new GpuCaptureImageSet.Image(label, texture, width, height, localFile));
-				} catch (Exception exception) {
-					image.close();
-					future.completeExceptionally(exception);
-				} finally {
-					completedTarget.destroyBuffers();
-				}
-			}));
-		} catch (Exception exception) {
-			if (target != null) {
-				target.destroyBuffers();
-			}
-			ClientGpuCaptureContext.end();
-			future.completeExceptionally(exception);
-		}
-		return future;
-	}
+    private record Bundle(List<GpuCaptureImageSet.Image> images,String metadataJson) {}
+    private static CompletableFuture<Bundle> renderOne(Minecraft client,GpuCaptureRequestPayload payload,int width,int height,ClientGpuCaptureContext.CameraSpec spec) {
+        var capturedLevel=client.level;
+        var options=payload.options();
+        boolean depth=options.has("include_depth") && options.get("include_depth").getAsBoolean();
+        boolean section=options.has("section");
+        String type=section?"section":payload.captureType();
+        var metadata=new com.google.gson.JsonObject();
+        metadata.add("warnings",new com.google.gson.JsonArray());metadata.add("notes",new com.google.gson.JsonArray());
+        metadata.addProperty("capture_type",type);metadata.addProperty("width",width);metadata.addProperty("height",height);
+        metadata.addProperty("projection",spec.projection().name().toLowerCase(Locale.ROOT));
+        metadata.add("camera_position",com.tico.mineagent.capture.CaptureChannels.vectorJson(spec.position()));
+        metadata.addProperty("yaw_degrees",spec.yaw());metadata.addProperty("pitch_degrees",spec.pitch());
+        metadata.addProperty("depth_near",com.tico.mineagent.capture.CaptureChannels.number(options,"depth_near",0));
+        metadata.addProperty("depth_far",com.tico.mineagent.capture.CaptureChannels.number(options,"depth_far",256));
+        CompletableFuture<ClientDepthCapture.Data> depthData=new CompletableFuture<>();
+        if(!depth) depthData.complete(null);
+        RenderTarget target=new TextureTarget("MineAgent "+type,width,height,true);
+        CompletableFuture<Void> rendered;
+        try {
+            RenderSystem.getDevice().createCommandEncoder().clearColorAndDepthTextures(target.getColorTexture(),0x00000000,target.getDepthTexture(),1);
+            if(section) {
+                float half=spec.orthographicHalfHeight(),clip=Math.max(client.gameRenderer.getDepthFar(),spec.clipDepth());
+                var projection=new org.joml.Matrix4f().setOrtho(-half*width/height,half*width/height,-half,half,-clip,clip);
+                rendered=ClientSectionCapture.render(client,target,spec,projection,options.getAsJsonObject("section"),metadata)
+                        .thenRun(()->{if(depth) ClientDepthCapture.read(target,projection).whenComplete((data,error)->{if(error!=null)depthData.completeExceptionally(error);else depthData.complete(data);});});
+            } else {
+                HitResult oldHitResult=client.hitResult;
+                Entity oldCrosshairPickEntity=client.crosshairPickEntity;
+                MobEffectInstance oldNightVision=client.player.getEffect(MobEffects.NIGHT_VISION);
+                MobEffectInstance oldNightVisionCopy=oldNightVision==null?null:new MobEffectInstance(oldNightVision);
+                client.hitResult=null;client.crosshairPickEntity=null;
+                java.util.concurrent.atomic.AtomicBoolean depthScheduled=new java.util.concurrent.atomic.AtomicBoolean();
+                try {
+                    applyCaptureNightVision(client);
+                    ClientGpuCaptureContext.begin(target,spec);
+                    if(depth) ClientGpuCaptureContext.depthHook(projection -> {depthScheduled.set(true);ClientDepthCapture.read(target,projection)
+                            .whenComplete((data,error)->{if(error!=null)depthData.completeExceptionally(error);else depthData.complete(data);});});
+                    client.gameRenderer.renderLevel(client.getDeltaTracker());
+                    if(depth && !depthScheduled.get()) throw new IllegalStateException("Renderer did not expose the scene depth capture hook.");
+                } finally {
+                    ClientGpuCaptureContext.end();client.hitResult=oldHitResult;client.crosshairPickEntity=oldCrosshairPickEntity;
+                    restoreNightVision(client,oldNightVisionCopy);
+                }
+                rendered=CompletableFuture.completedFuture(null);
+            }
+        } catch(Throwable error) { target.destroyBuffers();return CompletableFuture.failedFuture(error); }
+        CompletableFuture<NativeImage> color=new CompletableFuture<>();
+        rendered.whenComplete((unused,error)->{
+            if(error!=null) {color.completeExceptionally(error);depthData.completeExceptionally(error);}
+            else try {Screenshot.takeScreenshot(target,color::complete);} catch(Throwable failure) {color.completeExceptionally(failure);depthData.completeExceptionally(failure);}
+        });
+        // Both GPU readbacks finish before disk encoding. Keep render work on the client thread.
+        var result=color.thenCombine(depthData,(image,data)->new Object[]{image,data})
+                .thenCompose(pair->CompletableFuture.supplyAsync(()->{
+                    NativeImage rgb=(NativeImage)pair[0];ClientDepthCapture.Data data=(ClientDepthCapture.Data)pair[1];
+                    NativeImage preview=null;
+                    try {
+                        String rgbPath=ClientCaptureLog.save(type,"camera",rgb);
+                        if(rgbPath.isBlank()) throw new IllegalStateException("Failed to save color capture PNG.");
+                        metadata.addProperty("color_png",rgbPath);
+                        String depthPath="";
+                        if(data!=null) {
+                            preview=ClientDepthCapture.preview(data,options);
+                            depthPath=ClientCaptureLog.save(type,"depth",preview);
+                            if(depthPath.isBlank()) throw new IllegalStateException("Failed to save depth preview PNG.");
+                            metadata.addProperty("depth_png",depthPath);
+                            ClientDepthCapture.saveMetric(data,depthPath,metadata);
+                        } else if(section) ClientCaptureLog.appendArtifact(metadata);
+                        return new Saved(rgb,preview,rgbPath,depthPath);
+                    } catch(Exception error) {rgb.close();if(preview!=null)preview.close();throw new java.util.concurrent.CompletionException(error);}
+                },net.minecraft.Util.ioPool()))
+                .thenCompose(saved->{
+                    CompletableFuture<Bundle> registered=new CompletableFuture<>();
+                    client.execute(()->{
+                        java.util.ArrayList<GpuCaptureImageSet.Image> images=new java.util.ArrayList<>();
+                        try {
+                            if(client.level!=capturedLevel) {saved.rgb.close();if(saved.depth!=null)saved.depth.close();throw new IllegalStateException("World changed before capture completion.");}
+                            images.add(new GpuCaptureImageSet.Image("camera",register(client,type+"/camera_"+NEXT_TEXTURE_ID.incrementAndGet(),saved.rgb),width,height,saved.rgbPath));
+                            if(saved.depth!=null) images.add(new GpuCaptureImageSet.Image("depth",register(client,type+"/depth_"+NEXT_TEXTURE_ID.incrementAndGet(),saved.depth),width,height,saved.depthPath));
+                            registered.complete(new Bundle(List.copyOf(images),metadata.toString()));
+                        } catch(Throwable error) {for(var image:images)client.getTextureManager().release(image.texture());registered.completeExceptionally(error);}
+                    });return registered;
+                });
+        CompletableFuture.allOf(color,depthData).whenComplete((unused,error)->client.execute(()->{
+            target.destroyBuffers();
+            if(error!=null && color.isDone() && !color.isCompletedExceptionally()) color.join().close();
+        }));
+        return result;
+    }
+    private record Saved(NativeImage rgb,NativeImage depth,String rgbPath,String depthPath) {}
 
 	private static void applyCaptureNightVision(Minecraft client) {
 		if (client.player == null) {
@@ -188,69 +196,6 @@ public final class ClientGpuCapture {
 		}
 	}
 
-	private static void complete(CompletableFuture<GpuCaptureImageSet> future, String type, int width, int height, float fov, long started, List<GpuCaptureImageSet.Image> images, Throwable throwable) {
-		if (throwable != null) {
-			future.completeExceptionally(throwable);
-			return;
-		}
-		long durationMillis = Math.max(1L, Math.round((System.nanoTime() - started) / 1_000_000.0D));
-		future.complete(new GpuCaptureImageSet(type, width, height, fov, durationMillis, images));
-	}
-
-	private static ClientGpuCaptureContext.CameraSpec lookAt(Vec3 cameraPosition, Vec3 target, float fov) {
-		Vec3 delta = target.subtract(cameraPosition);
-		double horizontal = Math.sqrt(delta.x() * delta.x() + delta.z() * delta.z());
-		float yaw = (float) (Math.atan2(delta.z(), delta.x()) * 180.0D / Math.PI - 90.0D);
-		float pitch = (float) (-Math.atan2(delta.y(), horizontal) * 180.0D / Math.PI);
-		return new ClientGpuCaptureContext.CameraSpec(cameraPosition, yaw, pitch, fov);
-	}
-
-	private static ClientGpuCaptureContext.CameraSpec orthographicLookAt(Vec3 cameraPosition, Vec3 target, float fov, BlockPos min, BlockPos max, int width, int height) {
-		ClientGpuCaptureContext.CameraSpec perspectivePose = lookAt(cameraPosition, target, fov);
-		Vec3 forward = target.subtract(cameraPosition).normalize();
-		Vec3 worldUp = new Vec3(0.0D, 1.0D, 0.0D);
-		Vec3 right = forward.cross(worldUp);
-		if (right.lengthSqr() < 1.0E-8D) {
-			right = new Vec3(1.0D, 0.0D, 0.0D);
-		} else {
-			right = right.normalize();
-		}
-		Vec3 up = right.cross(forward).normalize();
-
-		double halfWidthNeeded = 1.0D;
-		double halfHeightNeeded = 1.0D;
-		for (int x = min.getX(); x <= max.getX() + 1; x += Math.max(1, max.getX() + 1 - min.getX())) {
-			for (int y = min.getY(); y <= max.getY() + 1; y += Math.max(1, max.getY() + 1 - min.getY())) {
-				for (int z = min.getZ(); z <= max.getZ() + 1; z += Math.max(1, max.getZ() + 1 - min.getZ())) {
-					Vec3 corner = new Vec3(x, y, z).subtract(target);
-					halfWidthNeeded = Math.max(halfWidthNeeded, Math.abs(corner.dot(right)));
-					halfHeightNeeded = Math.max(halfHeightNeeded, Math.abs(corner.dot(up)));
-				}
-			}
-		}
-
-		double padding = Math.max(2.0D, Math.max(halfWidthNeeded, halfHeightNeeded) * 0.08D);
-		halfWidthNeeded += padding;
-		halfHeightNeeded += padding;
-		double aspect = height <= 0 ? 1.0D : width / (double) height;
-		double halfHeight = Math.max(halfHeightNeeded, halfWidthNeeded / aspect);
-		double clipDepth = cameraPosition.distanceTo(target) + Math.sqrt(target.distanceToSqr(new Vec3(min.getX(), min.getY(), min.getZ()))) + Math.sqrt(target.distanceToSqr(new Vec3(max.getX() + 1.0D, max.getY() + 1.0D, max.getZ() + 1.0D))) + 64.0D;
-		return new ClientGpuCaptureContext.CameraSpec(
-				cameraPosition,
-				perspectivePose.yaw(),
-				perspectivePose.pitch(),
-				fov,
-				ClientGpuCaptureContext.ProjectionMode.ORTHOGRAPHIC,
-				(float) Math.max(1.0D, halfHeight),
-				(float) Math.max(256.0D, clipDepth));
-	}
-
-	private static String label(int[] sign) {
-		return (sign[0] > 0 ? "+x" : "-x")
-				+ (sign[1] > 0 ? "+y" : "-y")
-				+ (sign[2] > 0 ? "+z" : "-z");
-	}
-
 	private static ResourceLocation register(Minecraft client, String path, NativeImage image) {
 		String normalizedPath = path.toLowerCase(Locale.ROOT).replace("+", "p").replace("-", "n");
 		ResourceLocation location = ResourceLocation.fromNamespaceAndPath(MineAgent.MOD_ID, "gpu_capture/" + normalizedPath);
@@ -259,17 +204,4 @@ public final class ClientGpuCapture {
 		return location;
 	}
 
-	private static BlockPos min(BlockPos first, BlockPos second) {
-		return new BlockPos(
-				Math.min(first.getX(), second.getX()),
-				Math.min(first.getY(), second.getY()),
-				Math.min(first.getZ(), second.getZ()));
-	}
-
-	private static BlockPos max(BlockPos first, BlockPos second) {
-		return new BlockPos(
-				Math.max(first.getX(), second.getX()),
-				Math.max(first.getY(), second.getY()),
-				Math.max(first.getZ(), second.getZ()));
-	}
 }

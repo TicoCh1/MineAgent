@@ -116,7 +116,7 @@ public final class AgentConversationStateStore {
 		object.add("claude", claude);
 
 		JsonObject fallback = new JsonObject();
-		fallback.addProperty("strategy", "If provider state cannot be resumed, start a fresh provider conversation, read design://agent.md, design://brief.md, design://features, use attached initial sandbox screenshots, and take new captures before substantial edits.");
+		fallback.addProperty("strategy", "If provider state cannot be resumed, start a fresh provider conversation, read design://agent.md, design://brief.md, design://features, and request camera captures with explicit viewpoints before substantial edits when visual context is needed.");
 		fallback.addProperty("durable_project_memory", "design docs and structure metadata under the active per-player project folder");
 		object.add("fallback", fallback);
 

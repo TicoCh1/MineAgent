@@ -39,6 +39,9 @@ public final class AgentPromptContext {
 		builder.append("</run_environment>\n");
 
 		builder.append("<safety_boundary>\n");
+		builder.append("sandbox_enabled: ").append(!sandbox.isFullAccess()).append('\n');
+		builder.append("can_edit: ").append(sandbox.canEdit()).append('\n');
+		if (sandbox.isFullAccess()) builder.append("active_edit_scope: full_world\n");
 		builder.append("sandbox_complete: ").append(sandbox.hasCompleteBounds()).append('\n');
 		if (sandbox.hasCompleteBounds()) {
 			BlockPos min = sandbox.min();
@@ -53,7 +56,7 @@ public final class AgentPromptContext {
 		}
 		builder.append("prototype_sandbox: ").append(prototypeSummary(sandbox)).append('\n');
 		builder.append("sandbox_permission_mode: ").append(sandbox.permissionMode().id()).append(" (").append(sandbox.permissionMode().label()).append(")\n");
-		builder.append("write_scope: strict mode clips model-facing write tools to the current sandbox. In manual_expand or auto_expand_air mode, justified outside-sandbox operations may request or perform sandbox expansion before execution; tool results and approval outcomes are the source of truth.\n");
+		builder.append("write_scope: full mode has no sandbox or spatial edit boundary and requires no selection; world limits, masks and work budgets still apply. strict mode clips model-facing write tools to the current sandbox. In manual_expand or auto_expand_air mode, justified outside-sandbox operations may request or perform sandbox expansion before execution; tool results and approval outcomes are the source of truth.\n");
 		builder.append("coordinate_contract: use absolute x,y,z or @anchor+dx,dy,dz only; never use Minecraft player-relative ~ syntax.\n");
 		builder.append("execution_contract: provider adapters cannot edit the world directly; every read/write goes through MineAgent tools and server-thread execution.\n");
 		builder.append("</safety_boundary>\n");
@@ -99,7 +102,7 @@ public final class AgentPromptContext {
 		builder.append("</resource_registry_contract>\n");
 
 		builder.append("<visual_context>\n");
-		builder.append("initial_capture: eight clean sandbox_isometric screenshots from +/-X +/-Y +/-Z diagonal directions are attached to this first request.\n");
+		builder.append("initial_capture: no automatic startup capture. Request perspective or parallel/axonometric views with explicit camera parameters as needed; there is no fixed view count or sandbox framing.\n");
 		builder.append("initial_image_count: ").append(initialImages.size()).append('\n');
 		builder.append("initial_image_labels: ").append(imageLabels(initialImages)).append('\n');
 		builder.append("capture_result_contract: later capture tool results attach images to the next provider request; use those pixels for self-review before planning the next edit batch.\n");

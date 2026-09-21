@@ -23,6 +23,7 @@ public final class StructureSequenceOptimizer {
 	private static final Pattern REVERSED_RANGE_CONSTRAINT = Pattern.compile("^(-?\\d+)(>=|>)([A-Za-z][A-Za-z0-9_]*)(>=|>)(-?\\d+)$");
 	private static final Pattern IN_CONSTRAINT = Pattern.compile("^\\s*([A-Za-z][A-Za-z0-9_]*)\\s+(?:in|one_of)\\s*(?:\\[)?(.+?)(?:\\])?\\s*$", Pattern.CASE_INSENSITIVE);
 	private static final int MAX_GREEDY_LEAVES = 200_000;
+	private static final int MAX_SEARCH_NODES = 1_000_000;
 
 	private StructureSequenceOptimizer() {
 	}
@@ -51,8 +52,9 @@ public final class StructureSequenceOptimizer {
 			allNames.addAll(items);
 		}
 
+		Map<String, LinearExpression> expansionCache = new HashMap<>();
 		for (String name : allNames) {
-			expressions.put(name, expand(name, definitions, new HashSet<>(), new HashMap<>()));
+			expressions.put(name, expand(name, definitions, new HashSet<>(), expansionCache));
 		}
 
 		Set<String> atoms = new LinkedHashSet<>();
@@ -71,12 +73,16 @@ public final class StructureSequenceOptimizer {
 		dfs(variables, 0, new LinkedHashMap<>(), state);
 
 		List<Result> results = state.sortedResults();
+		if (state.limitReached()) {
+			warnings.add("Sequence search reached its work budget; returned candidates may not include the global optimum. Narrow the component domains or split the sequence.");
+		}
 		JsonObject output = new JsonObject();
 		output.addProperty("root", root);
 		output.addProperty("max_results", maxResults);
 		output.addProperty("max_unbounded_value", maxUnboundedValue);
 		output.addProperty("complete_search", !state.limitReached());
 		output.addProperty("visited_assignments", state.visitedLeaves());
+		output.addProperty("visited_search_nodes", state.visitedNodes);
 		output.addProperty("result_count", results.size());
 		output.add("definitions", definitionsJson(definitions));
 		output.add("atoms", strings(new ArrayList<>(atoms)));
@@ -360,6 +366,10 @@ public final class StructureSequenceOptimizer {
 		if (state.limitReached()) {
 			return;
 		}
+		if (++state.visitedNodes > MAX_SEARCH_NODES) {
+			state.limitReached = true;
+			return;
+		}
 		if (!state.canStillSatisfy(assignment)) {
 			return;
 		}
@@ -507,7 +517,7 @@ public final class StructureSequenceOptimizer {
 
 		private void add(LinearExpression other) {
 			for (Map.Entry<String, Long> entry : other.coefficients.entrySet()) {
-				coefficients.merge(entry.getKey(), entry.getValue(), Long::sum);
+				coefficients.merge(entry.getKey(), entry.getValue(), Math::addExact);
 			}
 		}
 
@@ -526,7 +536,7 @@ public final class StructureSequenceOptimizer {
 			for (Map.Entry<String, Long> entry : coefficients.entrySet()) {
 				Integer value = assignment.get(entry.getKey());
 				if (value != null) {
-					total += entry.getValue() * value;
+					total = Math.addExact(total, Math.multiplyExact(entry.getValue(), value));
 				}
 			}
 			return total;
@@ -535,7 +545,7 @@ public final class StructureSequenceOptimizer {
 		private long minimum(Map<String, Domain> domains) {
 			long total = 0L;
 			for (Map.Entry<String, Long> entry : coefficients.entrySet()) {
-				total += entry.getValue() * domains.get(entry.getKey()).min();
+				total = Math.addExact(total, Math.multiplyExact(entry.getValue(), domains.get(entry.getKey()).min()));
 			}
 			return total;
 		}
@@ -544,7 +554,7 @@ public final class StructureSequenceOptimizer {
 			long total = 0L;
 			for (Map.Entry<String, Long> entry : coefficients.entrySet()) {
 				Integer value = assignment.get(entry.getKey());
-				total += entry.getValue() * (value == null ? domains.get(entry.getKey()).min() : value);
+				total = Math.addExact(total, Math.multiplyExact(entry.getValue(), value == null ? domains.get(entry.getKey()).min() : value));
 			}
 			return total;
 		}
@@ -553,7 +563,7 @@ public final class StructureSequenceOptimizer {
 			long total = 0L;
 			for (Map.Entry<String, Long> entry : coefficients.entrySet()) {
 				Integer value = assignment.get(entry.getKey());
-				total += entry.getValue() * (value == null ? domains.get(entry.getKey()).max() : value);
+				total = Math.addExact(total, Math.multiplyExact(entry.getValue(), value == null ? domains.get(entry.getKey()).max() : value));
 			}
 			return total;
 		}
@@ -662,7 +672,7 @@ public final class StructureSequenceOptimizer {
 
 		private double target() {
 			if (hasLower() && hasUpper()) {
-				return (lower + upper) / 2.0D;
+				return lower / 2.0D + upper / 2.0D;
 			}
 			if (hasUpper()) {
 				return upper;
@@ -760,6 +770,7 @@ public final class StructureSequenceOptimizer {
 		private final Comparator<Result> bestFirst;
 		private final PriorityQueue<Result> best;
 		private int visitedLeaves;
+		private int visitedNodes;
 		private boolean limitReached;
 
 		private SearchState(int maxResults, ConstraintObjective objective, Map<String, LinearExpression> expressions, Map<String, SymbolConstraint> constraints, Map<String, Domain> domains) {
@@ -793,7 +804,7 @@ public final class StructureSequenceOptimizer {
 
 		private boolean canStillSatisfy(Map<String, Integer> assignment) {
 			for (SymbolConstraint constraint : constraints.values()) {
-				LinearExpression expression = expressions.getOrDefault(constraint.name(), LinearExpression.atom(constraint.name()));
+				LinearExpression expression = expressions.get(constraint.name());
 				long min = expression.partialMinimum(assignment, domains);
 				long max = expression.partialMaximum(assignment, domains);
 				if (constraint.hasLower() && max < constraint.effectiveLower()) {
@@ -820,7 +831,7 @@ public final class StructureSequenceOptimizer {
 
 		private boolean satisfies(Map<String, Integer> assignment) {
 			for (SymbolConstraint constraint : constraints.values()) {
-				LinearExpression expression = expressions.getOrDefault(constraint.name(), LinearExpression.atom(constraint.name()));
+				LinearExpression expression = expressions.get(constraint.name());
 				if (!constraint.accepts(expression.value(assignment))) {
 					return false;
 				}
@@ -830,7 +841,7 @@ public final class StructureSequenceOptimizer {
 
 		private List<Integer> orderedValues(String variable, Map<String, Integer> assignment) {
 			List<Integer> values = new ArrayList<>(domains.get(variable).values());
-			LinearExpression objectiveExpression = expressions.getOrDefault(objective.name(), LinearExpression.atom(objective.name()));
+			LinearExpression objectiveExpression = expressions.get(objective.name());
 			long coefficient = objectiveExpression.coefficient(variable);
 			if (coefficient == 0L) {
 				return values;
@@ -857,7 +868,7 @@ public final class StructureSequenceOptimizer {
 			double objectiveDistance = Math.abs(values.getOrDefault(objective.name(), 0L) - objective.target());
 			double totalDistance = 0.0D;
 			for (SymbolConstraint constraint : constraints.values()) {
-				long value = values.getOrDefault(constraint.name(), expressions.getOrDefault(constraint.name(), LinearExpression.atom(constraint.name())).value(frozen));
+				long value = values.get(constraint.name());
 				totalDistance += Math.abs(value - constraint.target());
 			}
 			Result result = new Result(frozen, values, objectiveDistance, totalDistance);

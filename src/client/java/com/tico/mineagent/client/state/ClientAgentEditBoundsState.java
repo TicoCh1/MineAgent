@@ -15,6 +15,10 @@ public final class ClientAgentEditBoundsState {
 	private ClientAgentEditBoundsState() {
 	}
 
+	public static void reset() {
+		ENTRIES.clear();
+	}
+
 	public static void registerReceiver() {
 		ClientPlayNetworking.registerGlobalReceiver(AgentEditBoundsPayload.ID, (payload, context) -> context.client().execute(() -> {
 			if (!payload.visible()) {

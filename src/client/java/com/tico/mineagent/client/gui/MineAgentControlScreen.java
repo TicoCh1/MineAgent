@@ -19,7 +19,7 @@ import net.minecraft.util.Mth;
 
 import com.tico.mineagent.client.raycast.RaycastImageSet;
 import com.tico.mineagent.client.capture.GpuCaptureImageSet;
-import com.tico.mineagent.client.model.ClientModelCatalog;
+import com.tico.mineagent.agent.AgentModelCatalog;
 import com.tico.mineagent.client.state.ClientAgentUiState;
 import com.tico.mineagent.client.state.ClientSandboxState;
 import com.tico.mineagent.agent.AgentPlanItem;
@@ -454,7 +454,8 @@ public class MineAgentControlScreen extends Screen {
 		graphics.fill(x, y, x + w, y + h, 0x880B1018);
 		graphics.fill(x, y, x + w, y + 1, 0x66465568);
 		graphics.drawString(font, "GPU capture", x + 8, y + 7, TEXT, false);
-		String meta = result.type() + "  " + result.width() + "x" + result.height() + "  " + String.format(Locale.ROOT, "%.1f", result.fovDegrees()) + " deg  " + result.durationMillis() + " ms";
+		String projection = "orthographic".equals(result.type()) ? "parallel" : String.format(Locale.ROOT, "%.1f deg", result.fovDegrees());
+		String meta = result.type() + "  " + result.width() + "x" + result.height() + "  " + projection + "  " + result.durationMillis() + " ms";
 		graphics.drawString(font, meta, x + w - Math.min(font.width(meta), w - 110) - 8, y + 7, MUTED, false);
 
 		int count = Math.max(1, result.images().size());
@@ -545,7 +546,7 @@ public class MineAgentControlScreen extends Screen {
 
 	private void ensureModelOptions() {
 		if (modelOptions.isEmpty()) {
-			modelOptions = new ArrayList<>(ClientModelCatalog.defaults(providerId));
+			modelOptions = new ArrayList<>(AgentModelCatalog.defaults(providerId));
 			modelListStatus = "offline defaults";
 		}
 		String configuredModel = ClientAgentUiState.model();
@@ -563,7 +564,7 @@ public class MineAgentControlScreen extends Screen {
 	private void resetModelsForProvider() {
 		modelDropdownOpen = false;
 		modelScroll = 0;
-		modelOptions = new ArrayList<>(ClientModelCatalog.defaults(providerId));
+		modelOptions = new ArrayList<>(AgentModelCatalog.defaults(providerId));
 		selectedModel = modelOptions.isEmpty() ? "" : modelOptions.get(0);
 		modelListStatus = "offline defaults";
 		updateModelButton();
@@ -579,7 +580,7 @@ public class MineAgentControlScreen extends Screen {
 		}
 		updateModelButton();
 		ClientAgentUiState.addLocal("Refreshing " + provider + " model list.");
-		ClientModelCatalog.refresh(provider, apiKey).whenComplete((result, throwable) -> {
+		AgentModelCatalog.refresh(provider, apiKey).whenComplete((result, throwable) -> {
 			Runnable apply = () -> {
 				if (!provider.equals(normalizedProvider())) {
 					return;
@@ -590,7 +591,7 @@ public class MineAgentControlScreen extends Screen {
 				} else {
 					modelOptions = new ArrayList<>(result.models());
 					if (modelOptions.isEmpty()) {
-						modelOptions = new ArrayList<>(ClientModelCatalog.defaults(provider));
+						modelOptions = new ArrayList<>(AgentModelCatalog.defaults(provider));
 					}
 					if (selectedModel == null || selectedModel.isBlank() || !modelOptions.contains(selectedModel)) {
 						selectedModel = modelOptions.get(0);
@@ -745,7 +746,8 @@ public class MineAgentControlScreen extends Screen {
 	private static String nextSandboxMode(String current) {
 		return switch (current) {
 			case "manual_expand" -> "auto_expand_air";
-			case "auto_expand_air" -> "strict";
+			case "auto_expand_air" -> "full";
+			case "full" -> "strict";
 			default -> "manual_expand";
 		};
 	}
@@ -754,6 +756,7 @@ public class MineAgentControlScreen extends Screen {
 		return switch (mode) {
 			case "manual_expand" -> "ask";
 			case "auto_expand_air" -> "auto-air";
+			case "full" -> "full world";
 			default -> "strict";
 		};
 	}

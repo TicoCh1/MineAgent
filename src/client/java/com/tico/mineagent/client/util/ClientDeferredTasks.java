@@ -13,6 +13,12 @@ public final class ClientDeferredTasks {
 	private ClientDeferredTasks() {
 	}
 
+	public static void reset() {
+		synchronized (TASKS) {
+			TASKS.clear();
+		}
+	}
+
 	public static void register() {
 		ClientTickEvents.END_CLIENT_TICK.register(client -> runDueTasks());
 	}

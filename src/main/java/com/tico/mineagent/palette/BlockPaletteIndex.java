@@ -49,6 +49,11 @@ public final class BlockPaletteIndex {
 		return entries.size();
 	}
 
+	/** Immutable catalog view for bounded, shape-aware material matching. */
+	public List<Entry> entries() {
+		return entries;
+	}
+
 	public QueryResult query(String mode, String query, String column, int limit) {
 		String normalizedMode = mode.toLowerCase(Locale.ROOT);
 		String normalizedQuery = query.trim();
@@ -99,7 +104,7 @@ public final class BlockPaletteIndex {
 				.filter(entry -> entry.hasColor() && !ignoredForColorSearch(entry))
 				.map(entry -> {
 					double distance = distance(target, entry.color());
-					return new Match(entry, distance, "RGB distance %.1f from %s".formatted(distance, target.hex()));
+					return new Match(entry, distance, "Oklab distance %.4f from %s".formatted(distance, target.hex()));
 				})
 				.sorted(matchComparator())
 				.toList();
@@ -216,7 +221,7 @@ public final class BlockPaletteIndex {
 		if (!"color".equals(mode)) {
 			return match.score();
 		}
-		return match.score() + entryPriority(match.entry()) * 10.0D;
+		return match.score() + entryPriority(match.entry()) * 0.025D;
 	}
 
 	private static int entryPriority(Entry entry) {
@@ -537,10 +542,8 @@ public final class BlockPaletteIndex {
 	}
 
 	private static double distance(Color a, Color b) {
-		int dr = a.r() - b.r();
-		int dg = a.g() - b.g();
-		int db = a.b() - b.b();
-		return Math.sqrt(dr * dr + dg * dg + db * db);
+		return Oklab.of((a.r() << 16) | (a.g() << 8) | a.b())
+				.distance(Oklab.of((b.r() << 16) | (b.g() << 8) | b.b()));
 	}
 
 	private static Color average(Color a, Color b) {

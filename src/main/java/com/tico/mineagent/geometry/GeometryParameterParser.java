@@ -68,7 +68,7 @@ public final class GeometryParameterParser {
 		List<String> warnings = new ArrayList<>(parsed.warnings());
 		int height = parsed.value();
 		if (height < 0) {
-			height = Math.abs(height);
+			height = EditRegionLimiter.clampToBlockCoordinate(Math.abs((long) height), "height", warnings);
 			warnings.add("height was negative and was corrected to its absolute value.");
 		}
 		if (height < 1) {

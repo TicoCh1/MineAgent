@@ -58,7 +58,7 @@ public final class MineAgentCommands {
 			"me", "forward", "back", "left", "right", "up", "down", "north", "south", "east", "west"
 	};
 	private static final String[] SANDBOX_PERMISSION_SUGGESTIONS = new String[] {
-			"strict", "manual_expand", "auto_expand_air"
+			"strict", "manual_expand", "auto_expand_air", "full"
 	};
 
 	private MineAgentCommands() {
@@ -75,10 +75,11 @@ public final class MineAgentCommands {
 	private static void registerRoot(CommandDispatcher<CommandSourceStack> dispatcher, CommandBuildContext registryAccess, String literal) {
 		dispatcher.register(Commands.literal(literal)
 				.requires(source -> source.hasPermission(2))
-				.executes(context -> startWeb(context, registryAccess, MineAgentWebHost.defaultPort()))
+				.executes(context -> startCodexHost(context, registryAccess, MineAgentMcpServer.defaultPort()))
 				.then(MineAgentAgentCommands.configure())
 				.then(MineAgentAgentCommands.agent(registryAccess))
-				.then(web(registryAccess))
+				.then(web("web", registryAccess))
+				.then(web("host", registryAccess))
 				.then(codex(registryAccess))
 				.then(Commands.literal("tool")
 						.executes(MineAgentCommands::bindTool))
@@ -172,16 +173,11 @@ public final class MineAgentCommands {
 
 	private static LiteralArgumentBuilder<CommandSourceStack> gpuCapture() {
 		return Commands.literal("capture")
-				.then(Commands.literal("isometric")
-						.executes(context -> requestIsometricCapture(context, 512, 512, 60.0D))
-						.then(Commands.argument("width", IntegerArgumentType.integer(256, 1920))
-								.then(Commands.argument("height", IntegerArgumentType.integer(256, 1080))
-										.then(Commands.argument("fov_degrees", DoubleArgumentType.doubleArg(30.0D, 90.0D))
-												.executes(context -> requestIsometricCapture(
-														context,
-														IntegerArgumentType.getInteger(context, "width"),
-														IntegerArgumentType.getInteger(context, "height"),
-														DoubleArgumentType.getDouble(context, "fov_degrees")))))))
+                .then(orthographicCapture("axo"))
+                .then(orthographicCapture("orthographic"))
+                .then(orthographicCapture("parallel"))
+                .then(orthographicCapture("depth"))
+                .then(Commands.literal("section").then(Commands.argument("options", StringArgumentType.greedyString()).executes(MineAgentCommands::requestSectionCapture)))
 				.then(Commands.literal("camera")
 						.then(Commands.argument("x", DoubleArgumentType.doubleArg())
 								.then(Commands.argument("y", DoubleArgumentType.doubleArg())
@@ -206,8 +202,8 @@ public final class MineAgentCommands {
 						.executes(context -> applyHistory(context, IntegerArgumentType.getInteger(context, "steps"), undo)));
 	}
 
-	private static LiteralArgumentBuilder<CommandSourceStack> web(CommandBuildContext registryAccess) {
-		return Commands.literal("web")
+	private static LiteralArgumentBuilder<CommandSourceStack> web(String name, CommandBuildContext registryAccess) {
+		return Commands.literal(name)
 				.executes(context -> startWeb(context, registryAccess, MineAgentWebHost.defaultPort()))
 				.then(Commands.literal("start")
 						.executes(context -> startWeb(context, registryAccess, MineAgentWebHost.defaultPort()))
@@ -297,6 +293,7 @@ public final class MineAgentCommands {
 			return 0;
 		}
 		SandboxSessions.get(player).setPermissionMode(mode);
+		SandboxSessions.sync(player);
 		MineAgentNetworking.sendAgentState(player);
 		MineAgentNetworking.sendAgentLog(player, "ok", "MineAgent sandbox permission mode set to " + mode.id() + " (" + mode.label() + ").");
 		return 1;
@@ -311,24 +308,42 @@ public final class MineAgentCommands {
 		return 1;
 	}
 
-	private static int requestIsometricCapture(CommandContext<CommandSourceStack> context, int width, int height, double fovDegrees) throws CommandSyntaxException {
-		ServerPlayer player = context.getSource().getPlayerOrException();
-		SandboxSession session = requireCompleteSandbox(player);
-		MineAgentNetworking.requestClientGpuCapture(player, new GpuCaptureRequestPayload(
-				0,
-				"sandbox_isometric",
-				width,
-				height,
-				fovDegrees,
-				0.0D,
-				0.0D,
-				0.0D,
-				0.0F,
-				0.0F,
-				session.min(),
-				session.max()));
-		return 1;
-	}
+    private static LiteralArgumentBuilder<CommandSourceStack> orthographicCapture(String name) {
+        return Commands.literal(name)
+                .then(Commands.argument("target", StringArgumentType.string())
+                    .then(Commands.argument("yaw_degrees", DoubleArgumentType.doubleArg())
+                        .then(Commands.argument("pitch_degrees", DoubleArgumentType.doubleArg(-90, 90))
+                            .then(Commands.argument("view_height", DoubleArgumentType.doubleArg(0.25, 4096))
+                                .executes(context -> requestOrthographicCapture(context, 512, 512, name.equals("depth")))
+                                .then(Commands.argument("width", IntegerArgumentType.integer(256, 1920))
+                                    .then(Commands.argument("height", IntegerArgumentType.integer(256, 1080))
+                                        .executes(context -> requestOrthographicCapture(context,
+                                            IntegerArgumentType.getInteger(context, "width"), IntegerArgumentType.getInteger(context, "height"), name.equals("depth")))))))));
+    }
+
+    private static int requestOrthographicCapture(CommandContext<CommandSourceStack> context, int width, int height, boolean depth) throws CommandSyntaxException {
+        ServerPlayer player = context.getSource().getPlayerOrException();
+        BlockPos target = com.tico.mineagent.geometry.GeometryParameterParser.parseBlockPos(context.getSource(),
+                SandboxSessions.get(player), StringArgumentType.getString(context, "target")).pos();
+        MineAgentNetworking.requestClientGpuCapture(player, new GpuCaptureRequestPayload(0, "orthographic", width, height, 60,
+                target.getX() + 0.5, target.getY() + 0.5, target.getZ() + 0.5,
+                (float) DoubleArgumentType.getDouble(context, "yaw_degrees"), (float) DoubleArgumentType.getDouble(context, "pitch_degrees"),
+                DoubleArgumentType.getDouble(context, "view_height"), depth ? "{\"include_depth\":true}" : "{}"));
+        return 1;
+    }
+
+    private static int requestSectionCapture(CommandContext<CommandSourceStack> context) throws CommandSyntaxException {
+        ServerPlayer player=context.getSource().getPlayerOrException();
+        try {
+            var args=com.google.gson.JsonParser.parseString(StringArgumentType.getString(context,"options")).getAsJsonObject();
+            com.tico.mineagent.capture.CaptureChannels.validateCamera(args,true);
+            var options=com.tico.mineagent.capture.CaptureRequests.options(player,args,true,false);
+            var target=com.tico.mineagent.geometry.GeometryParameterParser.parseBlockPos(context.getSource(),SandboxSessions.get(player),args.get("target").getAsString()).pos();
+            MineAgentNetworking.requestClientGpuCapture(player,new GpuCaptureRequestPayload(0,"orthographic",args.get("width").getAsInt(),args.get("height").getAsInt(),60,
+                    target.getX()+.5,target.getY()+.5,target.getZ()+.5,(float)(args.get("yaw_degrees").getAsDouble()%360),args.get("pitch_degrees").getAsFloat(),args.get("view_height").getAsDouble(),options.toString()));
+            return 1;
+        } catch(RuntimeException error) {context.getSource().sendFailure(Component.literal("Section capture: "+error.getMessage()));return 0;}
+    }
 
 	private static int requestVirtualCameraCapture(CommandContext<CommandSourceStack> context, int width, int height, double fovDegrees) throws CommandSyntaxException {
 		ServerPlayer player = context.getSource().getPlayerOrException();
@@ -341,10 +356,9 @@ public final class MineAgentCommands {
 				DoubleArgumentType.getDouble(context, "x"),
 				DoubleArgumentType.getDouble(context, "y"),
 				DoubleArgumentType.getDouble(context, "z"),
-				(float) DoubleArgumentType.getDouble(context, "yaw_degrees"),
+                (float) (DoubleArgumentType.getDouble(context, "yaw_degrees") % 360.0D),
 				(float) DoubleArgumentType.getDouble(context, "pitch_degrees"),
-				BlockPos.ZERO,
-				BlockPos.ZERO));
+				0.0D));
 		return 1;
 	}
 

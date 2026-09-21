@@ -13,6 +13,17 @@ import com.tico.mineagent.client.mixin.CameraAccessor;
 public final class ClientGpuCaptureContext {
 	private static RenderTarget renderTarget;
 	private static CameraSpec cameraSpec;
+    private static java.util.function.Consumer<Matrix4f> depthHook;
+    private static Matrix4f sceneProjection;
+    public static void depthHook(java.util.function.Consumer<Matrix4f> hook) {depthHook=hook;sceneProjection=null;}
+    public static void recordProjection(Matrix4f projection) {if(active()) sceneProjection=new Matrix4f(projection);}
+    public static void beforeDepthClear() {
+        if(active() && depthHook!=null) {
+            var hook=depthHook; depthHook=null;
+            if(sceneProjection==null) throw new IllegalStateException("Scene projection was not observed for depth capture.");
+            hook.accept(sceneProjection);
+        }
+    }
 
 	private ClientGpuCaptureContext() {
 	}
@@ -25,6 +36,7 @@ public final class ClientGpuCaptureContext {
 	public static void end() {
 		renderTarget = null;
 		cameraSpec = null;
+        depthHook=null;sceneProjection=null;
 	}
 
 	public static boolean active() {
@@ -57,7 +69,7 @@ public final class ClientGpuCaptureContext {
 		}
 		float aspect = target.height <= 0 ? 1.0F : target.width / (float) target.height;
 		if (spec.projection() == ProjectionMode.ORTHOGRAPHIC) {
-			float halfHeight = Math.max(1.0F, spec.orthographicHalfHeight());
+			float halfHeight = Math.max(0.125F, spec.orthographicHalfHeight());
 			float halfWidth = halfHeight * aspect;
 			float depth = Math.max(renderer.getDepthFar(), spec.clipDepth());
 			return new Matrix4f().setOrtho(-halfWidth, halfWidth, -halfHeight, halfHeight, -depth, depth);

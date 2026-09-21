@@ -12,6 +12,10 @@ public final class AgentHostModes {
 	private AgentHostModes() {
 	}
 
+	public static void clearAll() {
+		HOST_MODES.clear();
+	}
+
 	public static AgentHostMode get(ServerPlayer player) {
 		return HOST_MODES.getOrDefault(player.getUUID(), AgentHostMode.INTERNAL);
 	}

@@ -77,7 +77,7 @@ public final class SandboxConfigStore {
 	}
 
 	public static JsonObject saveCurrent(ServerPlayer player, SandboxSession sandbox, String scope) throws IOException {
-		if (!sandbox.hasCompleteBounds()) {
+		if (!sandbox.canEdit()) {
 			throw new IllegalStateException("MineAgent sandbox is incomplete; select bounds before saving a sandbox config.");
 		}
 		SandboxPermissionMode permission = sandbox.permissionMode();
@@ -98,9 +98,10 @@ public final class SandboxConfigStore {
 		object.addProperty("player", player.getName().getString());
 		object.addProperty("player_uuid", player.getUUID().toString());
 		object.addProperty("project_id", projectId == null ? "" : projectId);
-		object.addProperty("complete", true);
-		object.add("min", posJson(min));
-		object.add("max", posJson(max));
+		boolean full = (permissionMode == null ? sandbox.permissionMode() : permissionMode) == SandboxPermissionMode.FULL;
+		boolean complete = !full && min != null && max != null;
+		object.addProperty("complete", complete);
+		if (complete) { object.add("min", posJson(min)); object.add("max", posJson(max)); }
 		object.addProperty("permission_mode", permissionMode == null ? sandbox.permissionMode().id() : permissionMode.id());
 		return object;
 	}
@@ -129,7 +130,19 @@ public final class SandboxConfigStore {
 	}
 
 	private static void applyToSession(SandboxSession sandbox, JsonObject config) {
+		if (config.has("permission_mode") && "full".equals(config.get("permission_mode").getAsString())) {
+			sandbox.setPermissionMode(SandboxPermissionMode.FULL);
+			return;
+		}
 		if (!config.has("min") || !config.has("max")) {
+			if (config.has("complete") && !config.get("complete").getAsBoolean() && config.has("permission_mode")) {
+				SandboxPermissionMode mode = SandboxPermissionMode.byId(config.get("permission_mode").getAsString());
+				if (mode != null) {
+					sandbox.setPermissionMode(mode);
+					sandbox.clearBounds();
+					return;
+				}
+			}
 			throw new IllegalArgumentException("Sandbox config is missing min or max coordinates.");
 		}
 		sandbox.setBounds(pos(config.getAsJsonObject("min")), pos(config.getAsJsonObject("max")));
@@ -155,6 +168,9 @@ public final class SandboxConfigStore {
 		object.addProperty("active_project_id", sandbox.activeProjectId());
 		object.addProperty("complete", sandbox.hasCompleteBounds());
 		object.addProperty("permission_mode", sandbox.permissionMode().id());
+		object.addProperty("sandbox_enabled", !sandbox.isFullAccess());
+		object.addProperty("can_edit", sandbox.canEdit());
+		object.addProperty("bounds", sandbox.boundsSummary());
 		if (sandbox.hasCompleteBounds()) {
 			object.add("min", posJson(sandbox.min()));
 			object.add("max", posJson(sandbox.max()));

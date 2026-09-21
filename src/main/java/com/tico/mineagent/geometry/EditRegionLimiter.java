@@ -20,7 +20,7 @@ public final class EditRegionLimiter {
 		Box raw = Box.of(first, second);
 		ensureSandboxCanContain(level, sandbox, raw.min(), raw.max(), warnings, operation);
 		long rawVolume = raw.volume();
-		Box sandboxed = raw.intersect(Box.of(sandbox.editMin(), sandbox.editMax()));
+		Box sandboxed = clipToSandbox(sandbox, raw);
 		long sandboxVolume = sandboxed == null ? 0L : sandboxed.volume();
 		Box clipped = sandboxed == null ? null : sandboxed.clipWorld(level);
 		long clippedVolume = clipped == null ? 0L : clipped.volume();
@@ -37,6 +37,8 @@ public final class EditRegionLimiter {
 	}
 
 	public static void ensureSandboxCanContain(ServerLevel level, SandboxSession sandbox, BlockPos first, BlockPos second, List<String> warnings, String operation) {
+		if (sandbox.isFullAccess()) return;
+		if (!sandbox.hasCompleteBounds()) throw new IllegalStateException("Select a complete sandbox or use permission full.");
 		Box requested = Box.of(first, second).clipWorld(level);
 		if (requested == null) {
 			return;
@@ -67,6 +69,12 @@ public final class EditRegionLimiter {
 					+ " block position(s) after boundary clipping, exceeding MineAgent's synchronous traversal limit of "
 					+ MAX_TRAVERSAL_BLOCKS + ". Split the operation into smaller regions.");
 		}
+	}
+
+	public static Box clipToSandbox(SandboxSession sandbox, Box requested) {
+		if (sandbox.isFullAccess()) return requested;
+		if (!sandbox.hasCompleteBounds()) throw new IllegalStateException("Select a complete sandbox or use permission full.");
+		return requested.intersect(Box.of(sandbox.editMin(), sandbox.editMax()));
 	}
 
 	public static long saturatedAdd(long a, long b) {

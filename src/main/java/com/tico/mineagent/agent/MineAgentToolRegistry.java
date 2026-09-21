@@ -34,7 +34,7 @@ import com.tico.mineagent.geometry.GeometryParameterParser;
 import com.tico.mineagent.geometry.GeometryParameterParser.ParsedBlockPos;
 import com.tico.mineagent.geometry.GeometryParameterParser.ParsedDouble;
 import com.tico.mineagent.geometry.GeometryParameterParser.ParsedInt;
-import com.tico.mineagent.geometry.WorldEditExpression;
+import com.tico.mineagent.agent.python.PythonTools;
 import com.tico.mineagent.history.AgentEditRecord;
 import com.tico.mineagent.mask.AgentMask;
 import com.tico.mineagent.mask.AgentMaskDefinition;
@@ -51,11 +51,12 @@ import com.tico.mineagent.structure.StructureSequenceOptimizer;
 public final class MineAgentToolRegistry {
 	public static final String CLIENT_RAYCAST_TOOL = "mineagent_raycast_capture";
 	public static final String CLIENT_VIRTUAL_CAMERA_TOOL = "mineagent_virtual_camera_capture";
-	public static final String CLIENT_SANDBOX_ISOMETRIC_TOOL = "mineagent_sandbox_isometric_capture";
+	public static final String CLIENT_DEPTH_TOOL = "mineagent_depth_capture";
+    public static final String CLIENT_SECTION_TOOL = "mineagent_section_capture";
+	public static final String CLIENT_ORTHOGRAPHIC_TOOL = "mineagent_orthographic_capture";
 	public static final String STRUCTURE_COMPARE_BBOXES_TOOL = "mineagent_structure_compare_bboxes";
 	public static final String BLOCK_FIND_TOOL = "mineagent_block_find";
 	public static final String BLOCK_DEBUG_3X3_TOOL = "mineagent_block_debug_3x3";
-	public static final String GEN_TOOL = "mineagent_gen";
 	private static final List<String> DEFAULT_PALETTE_COLUMNS = List.of(
 			"block_id",
 			"shape_description",
@@ -151,20 +152,23 @@ public final class MineAgentToolRegistry {
 						property("pitch_degrees", number("Minecraft camera pitch in degrees.")),
 						property("width", integer("Requested image width. Use 512 by default.")),
 						property("height", integer("Requested image height. Use 512 by default.")),
-						property("fov_degrees", number("Requested perspective FOV. Use 60 by default."))),
+						property("fov_degrees", number("Requested perspective FOV. Use 60 by default.")),
+                        property("include_depth", bool("Also capture aligned GPU depth PNG, float PFM and calibration JSON; default false.")),
+                        property("depth_near", number("Depth preview near distance in blocks; default 0.")),
+                        property("depth_far", number("Depth preview far distance in blocks; default 256."))),
 						required("x", "y", "z", "yaw_degrees", "pitch_degrees", "width", "height", "fov_degrees")),
 				true,
 				MineAgentToolRegistry::clientVirtualCamera));
-		tools.add(tool(
-				CLIENT_SANDBOX_ISOMETRIC_TOOL,
-				"Render eight clean GPU-accelerated orthographic isometric overview screenshots aimed at the current sandbox from the +/-X +/-Y +/-Z diagonal directions. Use this after coherent edit batches to inspect silhouette, massing, rooflines, underside/overhangs, and hidden alignment without perspective distortion. MineAgent overlays and vanilla targeting outlines are suppressed during capture, and temporary night-vision normalization reduces time-of-day darkness before client state is restored. Default width/height is 512x512. Width is clamped to 256-1920, height to 256-1080, and FOV is accepted for API compatibility while orthographic framing is derived from the sandbox bounds. Images are displayed in the MineAgent UI, saved locally, and attached to the next provider request when image input is supported.",
-				schema(properties(
-						property("width", integer("Requested image width. Use 512 by default.")),
-						property("height", integer("Requested image height. Use 512 by default.")),
-						property("fov_degrees", number("Requested perspective FOV. Use 60 by default."))),
-						required("width", "height", "fov_degrees")),
-				true,
-				MineAgentToolRegistry::clientSandboxIsometric));
+        tools.add(tool(CLIENT_ORTHOGRAPHIC_TOOL,
+                "Render one clean parallel/axonometric GPU screenshot using an explicit target, yaw, pitch and view_height in world blocks. No sandbox or bounding box is used for framing. Choose any viewpoint and call again for additional views; there is no fixed eight-view set. The player is not moved. Overlays are suppressed, lighting normalized, and the PNG saved and attached to model results.",
+                com.tico.mineagent.capture.CaptureChannels.cameraSchema(false), true,
+                MineAgentToolRegistry::clientOrthographic));
+        tools.add(tool(CLIENT_DEPTH_TOOL,
+                "Capture one parallel/axonometric color image and aligned GPU metric depth. Explicit camera target/yaw/pitch/view_height; no automatic framing. Saves depth preview PNG, float PFM and calibration JSON. Sky is invalid and transparency follows GPU depth-write behavior. For perspective depth use include_depth on virtual_camera_capture.",
+                com.tico.mineagent.capture.CaptureChannels.cameraSchema(false),true,MineAgentToolRegistry::clientOrthographic));
+        tools.add(tool(CLIENT_SECTION_TOOL,
+                "Capture a static architectural section using an independent parallel camera and arbitrary world-space cutting plane. region_pos1/region_pos2 bound reads (32768 blocks, 128 per axis), not camera framing. Retains the chosen plane side, optionally fills model cross-sections; does not edit blocks or player chunk meshes. Fluids, entities and special block-entity rendering are omitted; translucent models are treated as opaque. Warnings report affected model limitations. Optional aligned metric depth.",
+                com.tico.mineagent.capture.CaptureChannels.cameraSchema(true),true,MineAgentToolRegistry::clientOrthographic));
 		tools.add(tool(
 				"mineagent_mask_define",
 				"Define or replace a named MineAgent mask for later edits. Masks are reusable filters inspired by WorldEdit masks. Use not_blocks to protect adjacent blocks by excluding specific block states, blocks to affect only specific states, existing to ignore air, air to affect only air, and any_of/all_of/not to combine named masks.",
@@ -305,82 +309,17 @@ public final class MineAgentToolRegistry {
 						required("images")),
 				false,
 				MineAgentToolRegistry::deleteDesignImages));
-		tools.add(tool(
-				GEN_TOOL,
-				"WorldEdit //generate / //gen style bounded shape generation using structured MCP arguments instead of one long Minecraft chat command string. MineAgent requires pos1 and pos2 as the inclusive bbox because there is no WorldEdit selection, and this MCP JSON expression string has no Minecraft chat 256-character limit. The expression is evaluated once per block in the requested bbox after sandbox/world clipping; when the numeric result is > 0, MineAgent places block. Coordinate variables follow WorldEdit's default expression transform: x, y, z are normalized around the bbox center, approximately -1 at the low face and +1 at the high face; sx/sy/sz are bbox dimensions; lx/ly/lz are integer offsets from bbox min; world_x/world_y/world_z and wx/wy/wz are absolute coordinates. Supported syntax: numbers, parentheses, variables, constants pi/e/true/false, semicolon-separated statements, { } blocks, if/else, return, assignment = += -= *= /= %= ^=, prefix/postfix ++/--, unary + - ! ~, postfix factorial !, arithmetic + - * / % ^ or ** for power, bit shifts << >>, comparisons < <= > >= == != ~=, logical && ||, and ternary condition ? a : b. Supported functions include abs, acos, asin, atan, atan2, cbrt, ceil, cos, cosh, exp, floor, ln/log/log10, max, min, rint, round, sin, sinh, sqrt, tan, tanh, pow, hypot, clamp(value,min,max), signum, rotate(varA,varB,angle), swap(varA,varB), random(), randint(max), perlin(seed,x,y,z,frequency,octaves,persistence), voronoi(seed,x,y,z,frequency), ridgedmulti(seed,x,y,z,frequency,octaves), query(x,y,z,type,data), queryAbs(x,y,z,type,data), and queryRel(dx,dy,dz,type,data). query/queryAbs/queryRel compare type/data where -1 is wildcard; if type or data is a variable, MineAgent assigns the queried block's numeric type/data to it after comparison. MineAgent uses modern 1.21.10 block registry numeric id plus blockstate ordinal as the legacy type/data compatibility layer; assigning type/data can rewrite the output block state. Loops, switch, break/continue, megabuf/gmegabuf, closest/gclosest are not supported yet. Optimization is effect-aware: pure coordinate math gets the safest fast classification; random, query, mutable variables, statements, and type/data rewrite disable optimizations that would change WorldEdit-like behavior.",
-				schema(properties(
-						property("pos1", string("First inclusive bbox corner. Required; MineAgent //gen does not use a WorldEdit selection.")),
-						property("pos2", string("Second inclusive bbox corner. Required; the expression coordinate frame is derived from pos1/pos2 even if strict sandbox clipping trims traversal.")),
-						property("block", string("Minecraft block-state syntax to place where expression > 0, for example minecraft:stone or minecraft:oak_stairs[facing=east].")),
-						property("expression", string("WorldEdit-style expression. Example sphere: x*x + y*y + z*z <= 1. Example with type/data rewrite: if (x>0) { type=1; data=0; 1 } else 0. Example query: { type=-1; data=-1; queryRel(0,-1,0,type,data) && type != 0 }."))),
-						required("pos1", "pos2", "block", "expression")),
-				false,
-				MineAgentToolRegistry::genExpression));
-		tools.add(tool(
-				"mineagent_box_corners",
-				"Fill a rectangular box between two inclusive corner coordinates using one Minecraft block state. The operation is clipped to the sandbox and reports skipped blocks.",
-				schema(properties(
-						property("pos1", string("First inclusive corner coordinate.")),
-						property("pos2", string("Second inclusive corner coordinate, different from pos1 for a non-degenerate box.")),
-						property("block", string("Minecraft block-state syntax, for example minecraft:stone or minecraft:oak_stairs[facing=east]."))),
-						required("pos1", "pos2", "block")),
-				false,
-				MineAgentToolRegistry::boxCorners));
+		tools.addAll(PythonTools.tools());
 		tools.add(tool(
 				"mineagent_set_block",
-				"Set one block at one explicit coordinate to one Minecraft block state. The operation is hard-clipped to the sandbox and reports whether it changed, was unchanged, or was skipped.",
+				"Set one block using pos/block, or up to 65536 entries using blocks=[{pos,block}]. Modes are mutually exclusive. Bulk entries are fully parsed before writes, duplicate positions use the last state, and NBT is unsupported in bulk mode. Optional named mask applies to bulk mode. One history record; hard-clipped to the sandbox with skipped counts.",
 				schema(properties(
 						property("pos", string("Target coordinate.")),
-						property("block", string("Minecraft block-state syntax."))),
-						required("pos", "block")),
+						property("block", string("Minecraft block-state syntax.")),
+						property("blocks", bulkBlocksSchema()),
+						property("mask", string("Optional named mask for bulk mode."))), required()),
 				false,
 				MineAgentToolRegistry::setBlock));
-		tools.add(tool(
-				"mineagent_box_origin",
-				"Fill a rectangular box from an origin coordinate and three signed integer dimensions. Positive and negative dimensions choose the expansion direction; zero is corrected to one block.",
-				schema(properties(
-						property("origin", string("Origin coordinate.")),
-						property("size_x", string("Signed integer X dimension. Decimal values are rounded.")),
-						property("size_y", string("Signed integer Y dimension. Decimal values are rounded.")),
-						property("size_z", string("Signed integer Z dimension. Decimal values are rounded.")),
-						property("block", string("Minecraft block-state syntax."))),
-						required("origin", "size_x", "size_y", "size_z", "block")),
-				false,
-				MineAgentToolRegistry::boxOrigin));
-		tools.add(tool(
-				"mineagent_ellipsoid_center",
-				"Generate a voxel sphere or ellipsoid from a center coordinate and X/Y/Z radii, matching the MineAgent/WorldEdit-style radius plus half-block voxel test. Radii may be decimals and are clipped to the sandbox.",
-				schema(properties(
-						property("center", string("Center coordinate.")),
-						property("radius_x", string("Non-negative X radius. May be decimal.")),
-						property("radius_y", string("Non-negative Y radius. May be decimal.")),
-						property("radius_z", string("Non-negative Z radius. May be decimal.")),
-						property("block", string("Minecraft block-state syntax."))),
-						required("center", "radius_x", "radius_y", "radius_z", "block")),
-				false,
-				MineAgentToolRegistry::ellipsoidCenter));
-		tools.add(tool(
-				"mineagent_ellipsoid_box",
-				"Generate a voxel sphere or ellipsoid inscribed in the inclusive box between two coordinates. This is useful when the desired shape should touch all six faces of a bounding box.",
-				schema(properties(
-						property("pos1", string("First inclusive bounding-box corner.")),
-						property("pos2", string("Second inclusive bounding-box corner.")),
-						property("block", string("Minecraft block-state syntax."))),
-						required("pos1", "pos2", "block")),
-				false,
-				MineAgentToolRegistry::ellipsoidBox));
-		tools.add(tool(
-				"mineagent_cylinder",
-				"Generate a voxel cylinder from a center coordinate, an axis direction, an integer height, and a radius. Axis may be +x, -x, +y, -y, +z, or -z. Height is corrected to at least one; radius is corrected to at least one.",
-				schema(properties(
-						property("center", string("Center of the first cylinder slice.")),
-						property("axis", enumString("Cylinder height direction.", "+x", "-x", "+y", "-y", "+z", "-z")),
-						property("height", string("Integer height in blocks. Decimal values are rounded.")),
-						property("radius", string("Radius. May be decimal; values below 1 are corrected to 1.")),
-						property("block", string("Minecraft block-state syntax."))),
-						required("center", "axis", "height", "radius", "block")),
-				false,
-				MineAgentToolRegistry::cylinder));
 		tools.add(tool(
 				"mineagent_line",
 				"Draw a filled voxel line segment between two explicit coordinates, adapted from WorldEdit's line rasterization but without using a selection. Thickness is a non-negative radius; 0 draws a one-block-thick line.",
@@ -500,6 +439,7 @@ public final class MineAgentToolRegistry {
 						required("steps")),
 				false,
 				MineAgentToolRegistry::redo));
+		tools.addAll(AgentMeshTools.tools());
 		return new MineAgentToolRegistry(List.copyOf(tools));
 	}
 
@@ -526,6 +466,9 @@ public final class MineAgentToolRegistry {
 		content.addProperty("active_project_id", sandbox.activeProjectId());
 		content.addProperty("projects_resource", "projects://index");
 		content.addProperty("complete", sandbox.hasCompleteBounds());
+		content.addProperty("sandbox_enabled", !sandbox.isFullAccess());
+		content.addProperty("can_edit", sandbox.canEdit());
+		if (sandbox.isFullAccess()) content.add("active_edit_bounds", com.google.gson.JsonNull.INSTANCE);
 		content.addProperty("selector", sandbox.selectorType().id());
 		content.addProperty("permission_mode", sandbox.permissionMode().id());
 		content.addProperty("permission_mode_label", sandbox.permissionMode().label());
@@ -585,6 +528,9 @@ public final class MineAgentToolRegistry {
 		content.addProperty("query", result.query());
 		content.addProperty("limit", result.limit());
 		content.addProperty("total_rows", result.totalRows());
+		content.addProperty("palette_source", BlockPaletteIndex.resourcePath());
+		content.addProperty("color_metric", "oklab");
+		content.add("notes", strings(List.of("Bundled texture-derived catalog; no runtime resource-pack or multi-view rendered color sampling. Color search uses Oklab distance plus construction-category preference.")));
 		content.addProperty("returned", result.matches().size());
 		content.add("default_columns", strings(DEFAULT_PALETTE_COLUMNS));
 		content.add("available_extra_columns", strings(EXTRA_PALETTE_COLUMNS));
@@ -1000,8 +946,8 @@ public final class MineAgentToolRegistry {
 		throw new IllegalStateException("mineagent_virtual_camera_capture is a client perception tool handled asynchronously by AgentRuntime.");
 	}
 
-	private static AgentToolOutput clientSandboxIsometric(AgentToolContext context, JsonObject arguments) {
-		throw new IllegalStateException("mineagent_sandbox_isometric_capture is a client perception tool handled asynchronously by AgentRuntime.");
+	private static AgentToolOutput clientOrthographic(AgentToolContext context, JsonObject arguments) {
+		throw new IllegalStateException("mineagent_orthographic_capture is a client perception tool handled asynchronously by AgentRuntime.");
 	}
 
 	private static AgentToolOutput defineMask(AgentToolContext context, JsonObject arguments) throws Exception {
@@ -1037,102 +983,34 @@ public final class MineAgentToolRegistry {
 		return AgentToolOutput.ok(content);
 	}
 
-	private static AgentToolOutput setBlock(AgentToolContext context, JsonObject arguments) throws Exception {
-		requireCompleteSandbox(context.sandbox());
-		List<String> warnings = new ArrayList<>();
-		ParsedBlockPos pos = parsePos(context, arguments, "pos");
-		warnings.addAll(pos.warnings());
-		GeometryEditResult result = GeometryEditService.setBlock(level(context), context.sandbox(), block(context, arguments), pos.pos(), warnings);
-		return editOutputWithStructureImpact(context, result, "set_block", false);
-	}
-
-	private static AgentToolOutput genExpression(AgentToolContext context, JsonObject arguments) throws Exception {
-		requireCompleteSandbox(context.sandbox());
-		List<String> warnings = new ArrayList<>();
-		ParsedBlockPos pos1 = parsePos(context, arguments, "pos1");
-		ParsedBlockPos pos2 = parsePos(context, arguments, "pos2");
-		warnings.addAll(pos1.warnings());
-		warnings.addAll(pos2.warnings());
-		String blockText = requireString(arguments, "block");
-		WorldEditExpression expression = WorldEditExpression.compile(requireString(arguments, "expression"));
-		GeometryEditResult result = GeometryEditService.generateExpression(level(context), context.sandbox(), block(context, blockText), pos1.pos(), pos2.pos(), expression, warnings);
-		AgentToolOutput output = editOutputWithStructureImpact(context, result, "gen", isAirBlockText(blockText));
-		output.content().addProperty("expression", expression.source());
-		output.content().addProperty("expression_false_or_nonfinite", result.skippedByMask());
-		output.content().add("expression_effects", expressionEffects(expression.effects()));
-		output.content().add("enabled_optimizations", strings(expression.enabledOptimizations()));
-		output.content().add("disabled_optimizations", strings(expression.disabledOptimizations()));
-		return output;
-	}
-
-	private static AgentToolOutput boxCorners(AgentToolContext context, JsonObject arguments) throws Exception {
-		requireCompleteSandbox(context.sandbox());
-		List<String> warnings = new ArrayList<>();
-		ParsedBlockPos pos1 = parsePos(context, arguments, "pos1");
-		ParsedBlockPos pos2 = parsePos(context, arguments, "pos2");
-		warnings.addAll(pos1.warnings());
-		warnings.addAll(pos2.warnings());
-		GeometryEditResult result = GeometryEditService.fillBox(level(context), context.sandbox(), block(context, arguments), pos1.pos(), pos2.pos(), warnings);
-		return editOutputWithStructureImpact(context, result, "box", true);
-	}
-
-	private static AgentToolOutput boxOrigin(AgentToolContext context, JsonObject arguments) throws Exception {
-		requireCompleteSandbox(context.sandbox());
-		List<String> warnings = new ArrayList<>();
-		ParsedBlockPos origin = parsePos(context, arguments, "origin");
-		ParsedInt sizeX = GeometryParameterParser.parseSignedSize(requireString(arguments, "size_x"), "size_x");
-		ParsedInt sizeY = GeometryParameterParser.parseSignedSize(requireString(arguments, "size_y"), "size_y");
-		ParsedInt sizeZ = GeometryParameterParser.parseSignedSize(requireString(arguments, "size_z"), "size_z");
-		warnings.addAll(origin.warnings());
-		warnings.addAll(sizeX.warnings());
-		warnings.addAll(sizeY.warnings());
-		warnings.addAll(sizeZ.warnings());
-		GeometryEditResult result = GeometryEditService.fillBoxFromOrigin(level(context), context.sandbox(), block(context, arguments), origin.pos(), sizeX.value(), sizeY.value(), sizeZ.value(), warnings);
-		return editOutputWithStructureImpact(context, result, "box_origin", true);
-	}
-
-	private static AgentToolOutput ellipsoidCenter(AgentToolContext context, JsonObject arguments) throws Exception {
-		requireCompleteSandbox(context.sandbox());
-		List<String> warnings = new ArrayList<>();
-		ParsedBlockPos center = parsePos(context, arguments, "center");
-		ParsedDouble radiusX = GeometryParameterParser.parseNonNegativeDouble(requireString(arguments, "radius_x"), "radius_x");
-		ParsedDouble radiusY = GeometryParameterParser.parseNonNegativeDouble(requireString(arguments, "radius_y"), "radius_y");
-		ParsedDouble radiusZ = GeometryParameterParser.parseNonNegativeDouble(requireString(arguments, "radius_z"), "radius_z");
-		warnings.addAll(center.warnings());
-		warnings.addAll(radiusX.warnings());
-		warnings.addAll(radiusY.warnings());
-		warnings.addAll(radiusZ.warnings());
-		GeometryEditResult result = GeometryEditService.makeEllipsoid(level(context), context.sandbox(), block(context, arguments), center.pos().getX(), center.pos().getY(), center.pos().getZ(), radiusX.value(), radiusY.value(), radiusZ.value(), warnings);
-		return editOutputWithStructureImpact(context, result, "ellipsoid", false);
-	}
-
-	private static AgentToolOutput ellipsoidBox(AgentToolContext context, JsonObject arguments) throws Exception {
-		requireCompleteSandbox(context.sandbox());
-		List<String> warnings = new ArrayList<>();
-		ParsedBlockPos pos1 = parsePos(context, arguments, "pos1");
-		ParsedBlockPos pos2 = parsePos(context, arguments, "pos2");
-		warnings.addAll(pos1.warnings());
-		warnings.addAll(pos2.warnings());
-		GeometryEditResult result = GeometryEditService.makeEllipsoidInBox(level(context), context.sandbox(), block(context, arguments), pos1.pos(), pos2.pos(), warnings);
-		return editOutputWithStructureImpact(context, result, "ellipsoid_box", false);
-	}
-
-	private static AgentToolOutput cylinder(AgentToolContext context, JsonObject arguments) throws Exception {
-		requireCompleteSandbox(context.sandbox());
-		List<String> warnings = new ArrayList<>();
-		ParsedBlockPos center = parsePos(context, arguments, "center");
-		GeometryAxisDirection axis = GeometryAxisDirection.byId(requireString(arguments, "axis"));
-		if (axis == null) {
-			throw new IllegalArgumentException("Unsupported cylinder axis. Use one of +x, -x, +y, -y, +z, -z.");
-		}
-		ParsedInt height = GeometryParameterParser.parsePositiveHeight(requireString(arguments, "height"));
-		ParsedDouble radius = GeometryParameterParser.parseCylinderRadius(requireString(arguments, "radius"));
-		warnings.addAll(center.warnings());
-		warnings.addAll(height.warnings());
-		warnings.addAll(radius.warnings());
-		GeometryEditResult result = GeometryEditService.makeCylinder(level(context), context.sandbox(), block(context, arguments), center.pos(), axis, height.value(), radius.value(), warnings);
-		return editOutputWithStructureImpact(context, result, "cylinder", false);
-	}
+	private static JsonObject bulkBlocksSchema() {
+        JsonObject result=new JsonObject();result.addProperty("type","array");result.addProperty("minItems",1);result.addProperty("maxItems",65536);
+        result.add("items",schema(properties(property("pos",string("Absolute position or anchor.")),property("block",string("Block state without NBT."))),required("pos","block")));
+        return result;
+    }
+    private static AgentToolOutput setBlock(AgentToolContext context, JsonObject arguments) throws Exception {
+        requireCompleteSandbox(context.sandbox());
+        for(String key:arguments.keySet())if(!List.of("pos","block","blocks","mask").contains(key))throw new IllegalArgumentException("Unknown set_block argument: "+key);
+        List<String> warnings=new ArrayList<>();
+        if(arguments.has("blocks")) {
+            if(arguments.has("pos")||arguments.has("block"))throw new IllegalArgumentException("Use pos/block OR blocks, not both.");
+            AgentMeshTools.validate(arguments.get("blocks"),bulkBlocksSchema(),"blocks");
+            var states=new java.util.LinkedHashMap<BlockPos,net.minecraft.world.level.block.state.BlockState>();
+            for(var element:arguments.getAsJsonArray("blocks")) {
+                JsonObject item=element.getAsJsonObject();ParsedBlockPos pos=parsePos(context,item,"pos");warnings.addAll(pos.warnings());
+                String state=requireString(item,"block");if(state.contains("{"))throw new IllegalArgumentException("Bulk set_block does not accept NBT.");
+                states.put(pos.pos(),block(context,state).getState());
+            }
+            String maskName=optionalString(arguments,"mask");
+            var mask=maskName==null||maskName.isBlank()?null:AgentMaskResolver.resolveNamed(context.sandbox(),context.registryAccess(),maskName);
+            var result=GeometryEditService.placeMesh(level(context),context.sandbox(),states,mask,0,0,warnings,"set_blocks");
+            return editOutputWithStructureImpact(context,result,"set_blocks",states.values().stream().anyMatch(net.minecraft.world.level.block.state.BlockState::isAir));
+        }
+        if(arguments.has("mask"))throw new IllegalArgumentException("mask requires bulk blocks mode.");
+        ParsedBlockPos pos=parsePos(context,arguments,"pos");warnings.addAll(pos.warnings());
+        var result=GeometryEditService.setBlock(level(context),context.sandbox(),block(context,arguments),pos.pos(),warnings);
+        return editOutputWithStructureImpact(context,result,"set_block",false);
+    }
 
 	private static AgentToolOutput line(AgentToolContext context, JsonObject arguments) throws Exception {
 		requireCompleteSandbox(context.sandbox());
@@ -1200,7 +1078,7 @@ public final class MineAgentToolRegistry {
 		GeometryEditResult result = AgentEditService.move(level(context), context.sandbox(), sourceMask, pos1.pos(), pos2.pos(), fromReference.pos(), toReference.pos(), bool(arguments, "ignore_air", false), warnings);
 		JsonObject content = editResult(result);
 		if (result.changed() > 0 && result.hasAffectedBounds() && !context.sandbox().structures().empty()) {
-			if (sourceMask == null) {
+			if (canTraceWholeEdit(result)) {
 				List<String> structureWarnings = new ArrayList<>();
 				List<StructureComponentTracker.Registration> registrations = context.sandbox().structures().move(pos1.pos(), pos2.pos(), fromReference.pos(), toReference.pos(), structureWarnings);
 				if (!registrations.isEmpty() || !structureWarnings.isEmpty()) {
@@ -1209,7 +1087,7 @@ public final class MineAgentToolRegistry {
 					addStructureImpact(content, context, result, "move", false);
 				}
 			} else {
-				addStructureImpact(content, context, result, "move", false);
+				addPartialStructureImpact(content, context, result, "move", true);
 			}
 		}
 		return AgentToolOutput.ok(content);
@@ -1228,8 +1106,14 @@ public final class MineAgentToolRegistry {
 		List<StructureClipboardEntry> tracedComponents = result.clipboard().empty()
 				? List.of()
 				: context.sandbox().structures().copyEntries(pos1.pos(), pos2.pos(), reference.pos());
+		List<String> copyWarnings = new ArrayList<>(result.warnings());
+		if (!tracedComponents.isEmpty() && (result.skippedOutsideSandbox() > 0
+				|| result.skippedOutsideWorld() > 0 || result.skippedByMask() > 0)) {
+			tracedComponents = List.of();
+			copyWarnings.add("Structure lineage was omitted because this copy was clipped or filtered. Define components for the resulting blocks before reusing them.");
+		}
 		AgentClipboard clipboard = result.clipboard().withStructureComponents(tracedComponents);
-		result = new AgentCopyResult(clipboard, result.candidates(), result.copied(), result.skippedOutsideSandbox(), result.skippedOutsideWorld(), result.skippedByMask(), result.warnings());
+		result = new AgentCopyResult(clipboard, result.candidates(), result.copied(), result.skippedOutsideSandbox(), result.skippedOutsideWorld(), result.skippedByMask(), copyWarnings);
 		context.sandbox().setClipboard(clipboard);
 		return AgentToolOutput.ok(copyResult(result));
 	}
@@ -1245,11 +1129,14 @@ public final class MineAgentToolRegistry {
 		warnings.addAll(reference.warnings());
 		GeometryEditResult result = AgentEditService.paste(level(context), context.sandbox(), clipboard, optionalNamedMask(context, arguments, "mask"), reference.pos(), bool(arguments, "ignore_air", false), warnings);
 		List<String> structureWarnings = new ArrayList<>();
-		List<StructureComponentTracker.Registration> registrations = result.hasAffectedBounds()
+		List<StructureComponentTracker.Registration> registrations = canTraceWholeEdit(result)
 				? context.sandbox().structures().pasteEntries(clipboard.structureComponents(), reference.pos(), structureWarnings)
 				: List.of();
 		JsonObject content = editResult(result);
 		addStructureTrace(content, context, registrations, structureWarnings);
+		if (!canTraceWholeEdit(result)) {
+			addPartialStructureImpact(content, context, result, "paste", !clipboard.structureComponents().isEmpty());
+		}
 		return AgentToolOutput.ok(content);
 	}
 
@@ -1265,11 +1152,14 @@ public final class MineAgentToolRegistry {
 		warnings.addAll(count.warnings());
 		GeometryEditResult result = AgentEditService.stack(level(context), context.sandbox(), optionalNamedMask(context, arguments, "source_mask"), optionalNamedMask(context, arguments, "target_mask"), pos1.pos(), pos2.pos(), axis.direction(), count.value(), warnings);
 		List<String> structureWarnings = new ArrayList<>();
-		List<StructureComponentTracker.Registration> registrations = result.hasAffectedBounds()
+		List<StructureComponentTracker.Registration> registrations = canTraceWholeEdit(result)
 				? context.sandbox().structures().stack(pos1.pos(), pos2.pos(), axis.direction(), count.value(), structureWarnings)
 				: List.of();
 		JsonObject content = editResult(result);
 		addStructureTrace(content, context, registrations, structureWarnings);
+		if (!canTraceWholeEdit(result)) {
+			addPartialStructureImpact(content, context, result, "stack", !context.sandbox().structures().empty());
+		}
 		return AgentToolOutput.ok(content);
 	}
 
@@ -1285,11 +1175,14 @@ public final class MineAgentToolRegistry {
 		warnings.addAll(reference.warnings());
 		GeometryEditResult result = AgentEditService.rotate(level(context), context.sandbox(), pos1.pos(), pos2.pos(), reference.pos(), degrees, warnings);
 		List<String> structureWarnings = new ArrayList<>();
-		List<StructureComponentTracker.Registration> registrations = result.hasAffectedBounds()
+		List<StructureComponentTracker.Registration> registrations = canTraceWholeEdit(result)
 				? context.sandbox().structures().rotate(pos1.pos(), pos2.pos(), reference.pos(), degrees, structureWarnings)
 				: List.of();
 		JsonObject content = editResult(result);
 		addStructureTrace(content, context, registrations, structureWarnings);
+		if (!canTraceWholeEdit(result)) {
+			addPartialStructureImpact(content, context, result, "rotate", !context.sandbox().structures().empty());
+		}
 		return AgentToolOutput.ok(content);
 	}
 
@@ -1305,12 +1198,28 @@ public final class MineAgentToolRegistry {
 		warnings.addAll(reference.warnings());
 		GeometryEditResult result = AgentEditService.flip(level(context), context.sandbox(), pos1.pos(), pos2.pos(), reference.pos(), mirrorPlane(plane), warnings);
 		List<String> structureWarnings = new ArrayList<>();
-		List<StructureComponentTracker.Registration> registrations = result.hasAffectedBounds()
+		List<StructureComponentTracker.Registration> registrations = canTraceWholeEdit(result)
 				? context.sandbox().structures().flip(pos1.pos(), pos2.pos(), reference.pos(), plane, structureWarnings)
 				: List.of();
 		JsonObject content = editResult(result);
 		addStructureTrace(content, context, registrations, structureWarnings);
+		if (!canTraceWholeEdit(result)) {
+			addPartialStructureImpact(content, context, result, "flip", !context.sandbox().structures().empty());
+		}
 		return AgentToolOutput.ok(content);
+	}
+
+	private static boolean canTraceWholeEdit(GeometryEditResult result) {
+		// Bbox lineage describes a complete component, not an arbitrary clipped or masked subset.
+		return result.hasAffectedBounds() && result.skippedOutsideSandbox() == 0
+				&& result.skippedOutsideWorld() == 0 && result.skippedByMask() == 0;
+	}
+
+	private static void addPartialStructureImpact(JsonObject content, AgentToolContext context, GeometryEditResult result, String operation, boolean hasLineage) throws Exception {
+		if (hasLineage && result.hasAffectedBounds()) {
+			content.getAsJsonArray("warnings").add("Complete structure lineage was not propagated after this clipped or filtered " + operation + ". Inspect the affected blocks and redefine component bounds before reusing the structure.");
+		}
+		addStructureImpact(content, context, result, "partial " + operation, false);
 	}
 
 	private static AgentToolOutput undo(AgentToolContext context, JsonObject arguments) throws Exception {
@@ -1356,6 +1265,13 @@ public final class MineAgentToolRegistry {
 				break;
 			}
 
+			// A record created in full mode must not bypass a subsequently restored sandbox.
+			// Keep history records atomic: reject an out-of-scope record before touching the world.
+			if (!sandbox.allowsEditPosition(record.affectedMin().getX(), record.affectedMin().getY(), record.affectedMin().getZ())
+					|| !sandbox.allowsEditPosition(record.affectedMax().getX(), record.affectedMax().getY(), record.affectedMax().getZ())) {
+				if (undo) sandbox.pushUndo(record); else sandbox.pushRedo(record);
+				throw new IllegalStateException("History record is outside the active edit boundary. Restore its sandbox bounds or select permission full before retrying; no blocks were changed and the record was retained.");
+			}
 			GeometryEditResult result = undo ? record.undo(level) : record.redo(level);
 			if (undo) {
 				sandbox.pushRedo(record);
@@ -1402,7 +1318,7 @@ public final class MineAgentToolRegistry {
 		content.add("structure_trace", trace);
 	}
 
-	private static AgentToolOutput editOutputWithStructureImpact(AgentToolContext context, GeometryEditResult result, String operation, boolean deleteContained) throws Exception {
+	static AgentToolOutput editOutputWithStructureImpact(AgentToolContext context, GeometryEditResult result, String operation, boolean deleteContained) throws Exception {
 		JsonObject content = editResult(result);
 		addStructureImpact(content, context, result, operation, deleteContained);
 		return AgentToolOutput.ok(content);
@@ -1452,6 +1368,7 @@ public final class MineAgentToolRegistry {
 	}
 
 	private static void requireInsideSandbox(SandboxSession sandbox, BlockPos first, BlockPos second, String label) {
+		if (sandbox.isFullAccess()) return;
 		BlockPos min = new BlockPos(
 				Math.min(first.getX(), second.getX()),
 				Math.min(first.getY(), second.getY()),
@@ -1715,6 +1632,9 @@ public final class MineAgentToolRegistry {
 
 	private static int parseRotationDegrees(String raw) {
 		double value = Double.parseDouble(raw.trim());
+		if (!Double.isFinite(value) || value < Integer.MIN_VALUE || value > Integer.MAX_VALUE) {
+			throw new IllegalArgumentException("Rotate degrees must be finite and within integer range.");
+		}
 		int degrees = (int) Math.round(value);
 		if (Math.abs(value - degrees) > 0.001D) {
 			throw new IllegalArgumentException("Rotate degrees must be a whole-number multiple of 90. Prefer 90-degree steps unless no other method can satisfy the design.");
@@ -1841,7 +1761,7 @@ public final class MineAgentToolRegistry {
 	}
 
 	private static void requireCompleteSandbox(SandboxSession sandbox) {
-		if (!sandbox.hasCompleteBounds()) {
+		if (!sandbox.canEdit()) {
 			throw new IllegalStateException("MineAgent sandbox is incomplete. Use //mineagent tool and select two blocks before asking the agent to edit.");
 		}
 	}
@@ -1987,20 +1907,6 @@ public final class MineAgentToolRegistry {
 		content.addProperty("undo_records", sandbox.undoCount());
 		content.addProperty("redo_records", sandbox.redoCount());
 		return content;
-	}
-
-	private static JsonObject expressionEffects(WorldEditExpression.Effects effects) {
-		JsonObject object = new JsonObject();
-		object.addProperty("uses_statements", effects.usesStatements());
-		object.addProperty("uses_mutable_state", effects.usesMutableState());
-		object.addProperty("uses_random", effects.usesRandom());
-		object.addProperty("uses_noise", effects.usesNoise());
-		object.addProperty("uses_query", effects.usesQuery());
-		object.addProperty("uses_type_data", effects.usesTypeData());
-		object.addProperty("writes_type_data", effects.writesTypeData());
-		object.addProperty("pure_coordinate_math", effects.pureCoordinateMath());
-		object.addProperty("dynamic_output_block", effects.dynamicOutputBlock());
-		return object;
 	}
 
 	private static JsonObject copyResult(AgentCopyResult result) {

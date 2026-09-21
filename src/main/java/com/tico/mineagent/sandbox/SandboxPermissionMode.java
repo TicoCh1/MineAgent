@@ -5,7 +5,8 @@ import java.util.Locale;
 public enum SandboxPermissionMode {
 	STRICT("strict", "Sandbox only"),
 	MANUAL_EXPAND("manual_expand", "Ask to expand"),
-	AUTO_EXPAND_AIR("auto_expand_air", "Auto-expand through air");
+	AUTO_EXPAND_AIR("auto_expand_air", "Auto-expand through air"),
+	FULL("full", "Full world access (no sandbox)");
 
 	private final String id;
 	private final String label;

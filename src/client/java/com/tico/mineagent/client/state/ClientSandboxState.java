@@ -16,6 +16,13 @@ public final class ClientSandboxState {
 	private ClientSandboxState() {
 	}
 
+	public static void reset() {
+		toolEnabled = false;
+		selectorId = "cuboid";
+		complete = false;
+		min = max = BlockPos.ZERO;
+	}
+
 	public static void registerReceiver() {
 		ClientPlayNetworking.registerGlobalReceiver(SandboxStatePayload.ID, (payload, context) -> context.client().execute(() -> {
 			toolEnabled = payload.toolEnabled();

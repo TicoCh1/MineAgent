@@ -19,6 +19,10 @@ public final class AgentLogBuffer {
 	private AgentLogBuffer() {
 	}
 
+	public static void clearAll() {
+		LOGS.clear();
+	}
+
 	public static void add(ServerPlayer player, String level, String message) {
 		add(player.getUUID(), level, message, "");
 	}

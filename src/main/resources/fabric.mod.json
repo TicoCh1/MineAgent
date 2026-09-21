@@ -3,15 +3,14 @@
 	"id": "mineagent",
 	"version": "${version}",
 	"name": "MineAgent",
-	"description": "This is an example description! Tell everyone what your mod is about!",
+	"description": "Agentic assisted building with sandboxed editing, planning, and visual feedback for Minecraft builders.",
 	"authors": [
-		"Me!"
+		"TicoCh1"
 	],
 	"contact": {
-		"homepage": "https://fabricmc.net/",
-		"sources": "https://github.com/FabricMC/fabric-example-mod"
+		"sources": "https://github.com/TicoCh1/MineAgent"
 	},
-	"license": "CC0-1.0",
+	"license": "GPL-3.0-only",
 	"icon": "assets/mineagent/icon.png",
 	"environment": "*",
 	"entrypoints": {

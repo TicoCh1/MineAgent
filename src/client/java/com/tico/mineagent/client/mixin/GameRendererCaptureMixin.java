@@ -34,4 +34,13 @@ public abstract class GameRendererCaptureMixin {
 			ci.cancel();
 		}
 	}
+    @org.spongepowered.asm.mixin.injection.ModifyArg(method = "renderLevel", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/LevelRenderer;renderLevel(Lcom/mojang/blaze3d/resource/GraphicsResourceAllocator;Lnet/minecraft/client/DeltaTracker;ZLnet/minecraft/client/Camera;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;Lcom/mojang/blaze3d/buffers/GpuBufferSlice;Lorg/joml/Vector4f;Z)V"), index = 5)
+    private Matrix4f mineagent$recordSceneProjection(Matrix4f projection) {
+        ClientGpuCaptureContext.recordProjection(projection);
+        return projection;
+    }
+    @Inject(method = "renderLevel", at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/systems/CommandEncoder;clearDepthTexture(Lcom/mojang/blaze3d/textures/GpuTexture;D)V"))
+    private void mineagent$captureDepthBeforeHandClear(net.minecraft.client.DeltaTracker tracker, CallbackInfo ci) {
+        ClientGpuCaptureContext.beforeDepthClear();
+    }
 }

@@ -18,7 +18,6 @@ import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 public final class AgentModelCatalog {
@@ -61,6 +60,9 @@ public final class AgentModelCatalog {
 			try {
 				return "claude".equals(provider) ? fetchClaude(apiKey.trim()) : fetchOpenAi(apiKey.trim());
 			} catch (Exception exception) {
+				if (exception instanceof InterruptedException) {
+					Thread.currentThread().interrupt();
+				}
 				return new Result(provider, defaults(provider), "fallback", "Could not refresh model list: " + exception.getMessage());
 			}
 		});
@@ -99,8 +101,7 @@ public final class AgentModelCatalog {
 			}
 		}
 		entries.sort(Comparator.comparingLong(ModelEntry::created).reversed().thenComparing(ModelEntry::id));
-		List<String> models = unique(entries.stream().map(ModelEntry::id).toList(), defaults("openai"));
-		return new Result("openai", models, "online", "Loaded " + models.size() + " OpenAI model ids.");
+		return onlineResult("openai", entries.stream().map(ModelEntry::id).toList());
 	}
 
 	private static Result fetchClaude(String apiKey) throws IOException, InterruptedException {
@@ -144,8 +145,7 @@ public final class AgentModelCatalog {
 			}
 			uri = URI.create(ANTHROPIC_MODELS_URI + "?after_id=" + URLEncoder.encode(lastId, StandardCharsets.UTF_8));
 		}
-		List<String> models = unique(ids, defaults("claude"));
-		return new Result("claude", models, "online", "Loaded " + models.size() + " Claude model ids.");
+		return onlineResult("claude", ids);
 	}
 
 	private static boolean isOpenAiTextModel(String id) {
@@ -159,13 +159,12 @@ public final class AgentModelCatalog {
 		return lower.startsWith("gpt-") || lower.matches("o\\d.*");
 	}
 
-	private static List<String> unique(List<String> primary, List<String> fallback) {
-		Set<String> seen = new LinkedHashSet<>();
-		seen.addAll(primary);
-		if (seen.isEmpty()) {
-			seen.addAll(fallback);
+	private static Result onlineResult(String provider, List<String> ids) {
+		List<String> models = List.copyOf(new LinkedHashSet<>(ids));
+		if (models.isEmpty()) {
+			return new Result(provider, defaults(provider), "fallback", "The provider returned no compatible text models; showing offline defaults.");
 		}
-		return List.copyOf(seen);
+		return new Result(provider, models, "online", "Loaded " + models.size() + " " + provider + " model ids.");
 	}
 
 	private static String normalizeProvider(String providerId) {

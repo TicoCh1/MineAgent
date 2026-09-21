@@ -18,14 +18,18 @@ public record GpuCaptureResultPayload(
 		int imageCount,
 		String labels,
 		String message,
-		String localFiles) implements CustomPacketPayload {
+		String localFiles, String metadataJson) implements CustomPacketPayload {
 	private static final int MAX_TEXT_LENGTH = 1024;
 	private static final int MAX_PATH_TEXT_LENGTH = 16384;
 	public static final ResourceLocation PAYLOAD_ID = ResourceLocation.fromNamespaceAndPath(MineAgent.MOD_ID, "gpu_capture_result");
 	public static final Type<GpuCaptureResultPayload> ID = new Type<>(PAYLOAD_ID);
 	public static final StreamCodec<RegistryFriendlyByteBuf, GpuCaptureResultPayload> CODEC = StreamCodec.of(GpuCaptureResultPayload::write, GpuCaptureResultPayload::read);
 
+    public GpuCaptureResultPayload(int id,boolean ok,String type,int w,int h,double fov,long ms,int count,String labels,String message,String files) {
+        this(id,ok,type,w,h,fov,ms,count,labels,message,files,"{}");
+    }
 	public GpuCaptureResultPayload {
+        if (metadataJson == null || metadataJson.length() > 16384) throw new IllegalArgumentException("Capture metadata exceeds wire limit.");
 		captureType = limit(captureType);
 		labels = limit(labels);
 		message = limit(message);
@@ -49,6 +53,7 @@ public record GpuCaptureResultPayload(
 		buffer.writeUtf(payload.labels(), MAX_TEXT_LENGTH);
 		buffer.writeUtf(payload.message(), MAX_TEXT_LENGTH);
 		buffer.writeUtf(payload.localFiles(), MAX_PATH_TEXT_LENGTH);
+        buffer.writeUtf(payload.metadataJson(), 16384);
 	}
 
 	private static GpuCaptureResultPayload read(RegistryFriendlyByteBuf buffer) {
@@ -63,7 +68,7 @@ public record GpuCaptureResultPayload(
 				buffer.readInt(),
 				buffer.readUtf(MAX_TEXT_LENGTH),
 				buffer.readUtf(MAX_TEXT_LENGTH),
-				buffer.readUtf(MAX_PATH_TEXT_LENGTH));
+				buffer.readUtf(MAX_PATH_TEXT_LENGTH), buffer.readUtf(16384));
 	}
 
 	private static String limit(String text) {

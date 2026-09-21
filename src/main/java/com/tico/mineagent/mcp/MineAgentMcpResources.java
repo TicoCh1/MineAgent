@@ -21,6 +21,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
 
 import com.tico.mineagent.clipboard.AgentClipboard;
+import com.tico.mineagent.util.FileTail;
 import com.tico.mineagent.design.DesignDocumentStore;
 import com.tico.mineagent.history.AgentEditRecord;
 import com.tico.mineagent.mask.AgentMaskDefinition;
@@ -148,6 +149,9 @@ public final class MineAgentMcpResources {
 		object.addProperty("dimension", dimension.location().toString());
 		object.add("player_pos", pos(context.player().blockPosition()));
 		object.addProperty("complete", sandbox.hasCompleteBounds());
+		object.addProperty("sandbox_enabled", !sandbox.isFullAccess());
+		object.addProperty("can_edit", sandbox.canEdit());
+		if (sandbox.isFullAccess()) object.add("active_edit_bounds", com.google.gson.JsonNull.INSTANCE);
 		object.addProperty("selector", sandbox.selectorType().id());
 		object.addProperty("permission_mode", sandbox.permissionMode().id());
 		object.addProperty("permission_mode_label", sandbox.permissionMode().label());
@@ -223,10 +227,8 @@ public final class MineAgentMcpResources {
 		JsonArray captures = new JsonArray();
 		if (Files.isRegularFile(indexPath)) {
 			try {
-				List<String> lines = Files.readAllLines(indexPath, StandardCharsets.UTF_8);
-				int start = Math.max(0, lines.size() - CAPTURE_INDEX_LIMIT);
-				for (int i = start; i < lines.size(); i++) {
-					String line = lines.get(i).trim();
+				for (String rawLine : FileTail.readLastLines(indexPath, CAPTURE_INDEX_LIMIT)) {
+					String line = rawLine.trim();
 					if (line.isBlank()) {
 						continue;
 					}

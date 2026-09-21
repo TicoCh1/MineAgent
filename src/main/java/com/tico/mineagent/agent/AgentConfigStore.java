@@ -13,6 +13,10 @@ public final class AgentConfigStore {
 	private AgentConfigStore() {
 	}
 
+	public static void clearAll() {
+		PLAYER_CREDENTIALS.clear();
+	}
+
 	public static void configure(ServerPlayer player, AgentCredentials credentials) {
 		PLAYER_CREDENTIALS.put(player.getUUID(), credentials);
 	}

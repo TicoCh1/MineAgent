@@ -16,6 +16,10 @@ public final class SandboxSessions {
 	private SandboxSessions() {
 	}
 
+	public static void clearAll() {
+		SESSIONS.clear();
+	}
+
 	public static SandboxSession get(ServerPlayer player) {
 		return SESSIONS.computeIfAbsent(player.getUUID(), ignored -> {
 			SandboxSession session = new SandboxSession();
@@ -31,7 +35,7 @@ public final class SandboxSessions {
 
 	public static boolean effectiveToolEnabled(ServerPlayer player) {
 		SandboxSession session = get(player);
-		return session.toolEnabled() || isCreativeMode(player);
+		return !session.isFullAccess() && (session.toolEnabled() || isCreativeMode(player));
 	}
 
 	public static void sync(ServerPlayer player) {

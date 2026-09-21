@@ -55,7 +55,7 @@ public record AgentConversationRestore(
 	private static String fallbackNote(String reason) {
 		String cleanReason = reason == null || reason.isBlank() ? "No compatible persisted provider conversation state is available." : reason;
 		return cleanReason
-				+ "\nMineAgent is starting a fresh provider conversation for the active project. Restore project continuity by reading design://agent.md, design://brief.md, and design://features before making design assumptions. Use the attached initial sandbox screenshots, and take new capture screenshots before substantial edits if current visual state matters.";
+				+ "\nMineAgent is starting a fresh provider conversation for the active project. Restore project continuity by reading design://agent.md, design://brief.md, and design://features before making design assumptions. Request camera captures with explicit viewpoints before substantial edits if current visual state matters; no startup images are automatically captured.";
 	}
 
 	private static JsonArray copyArray(JsonArray source) {

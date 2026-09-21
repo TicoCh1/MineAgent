@@ -25,12 +25,17 @@ public final class BlockVolumeSimilarity {
 		long votePairs = 0L;
 
 		for (Transform transform : transforms) {
+			if (Thread.currentThread().isInterrupted()) {
+				throw new java.util.concurrent.CancellationException("Structure comparison was cancelled.");
+			}
 			transformsChecked++;
 			List<TransformedVoxel> transformed = transform(second.voxels(), transform);
-			Map<Long, Integer> votes = voteOffsets(first, transformed, options.maxOffset());
-			long transformVotePairs = votePairCount(first, transformed);
-			votePairs += transformVotePairs;
-			for (long offsetKey : topOffsets(votes, options.candidateOffsetsPerTransform())) {
+			Votes votes = voteOffsets(first, transformed, options.maxOffset());
+			votePairs += votes.pairs();
+			for (long offsetKey : topOffsets(votes.offsets(), options.candidateOffsetsPerTransform())) {
+				if (Thread.currentThread().isInterrupted()) {
+					throw new java.util.concurrent.CancellationException("Structure comparison was cancelled.");
+				}
 				Offset offset = Offset.unpack(offsetKey);
 				Match match = score(first, transformed, transform, offset);
 				offsetsEvaluated++;
@@ -65,7 +70,7 @@ public final class BlockVolumeSimilarity {
 		return transformed;
 	}
 
-	private static Map<Long, Integer> voteOffsets(Volume first, List<TransformedVoxel> transformed, int maxOffset) {
+	private static Votes voteOffsets(Volume first, List<TransformedVoxel> transformed, int maxOffset) {
 		Map<Long, Integer> votes = new HashMap<>();
 		long usedPairs = 0L;
 		for (Map.Entry<String, List<TransformedVoxel>> entry : bySignature(transformed).entrySet()) {
@@ -84,14 +89,17 @@ public final class BlockVolumeSimilarity {
 			if (pairs <= 0L) {
 				break;
 			}
-			usedPairs += pairs;
 
 			int firstStep = stride(firstVoxels.size(), (int) Math.sqrt(pairs));
 			int secondLimit = Math.max(1, (int) (pairs / Math.max(1, (firstVoxels.size() + firstStep - 1) / firstStep)));
 			int secondStep = stride(secondVoxels.size(), secondLimit);
 			for (int i = 0; i < firstVoxels.size(); i += firstStep) {
+				if (Thread.currentThread().isInterrupted()) {
+					throw new java.util.concurrent.CancellationException("Structure comparison was cancelled.");
+				}
 				Voxel a = firstVoxels.get(i);
 				for (int j = 0; j < secondVoxels.size(); j += secondStep) {
+					usedPairs++;
 					TransformedVoxel b = secondVoxels.get(j);
 					int dx = a.x() - b.x();
 					int dy = a.y() - b.y();
@@ -103,18 +111,7 @@ public final class BlockVolumeSimilarity {
 			}
 		}
 		votes.putIfAbsent(Offset.pack(0, 0, 0), 0);
-		return votes;
-	}
-
-	private static long votePairCount(Volume first, List<TransformedVoxel> transformed) {
-		long pairs = 0L;
-		for (Map.Entry<String, List<TransformedVoxel>> entry : bySignature(transformed).entrySet()) {
-			List<Voxel> firstVoxels = first.bySignature().get(entry.getKey());
-			if (firstVoxels != null) {
-				pairs += (long) firstVoxels.size() * entry.getValue().size();
-			}
-		}
-		return pairs;
+		return new Votes(votes, usedPairs);
 	}
 
 	private static Map<String, List<TransformedVoxel>> bySignature(List<TransformedVoxel> voxels) {
@@ -129,17 +126,25 @@ public final class BlockVolumeSimilarity {
 		if (size <= 0 || requestedCount <= 0 || size <= requestedCount) {
 			return 1;
 		}
-		return Math.max(1, size / requestedCount);
+		return Math.max(1, (int) (((long) size + requestedCount - 1) / requestedCount));
 	}
 
 	private static List<Long> topOffsets(Map<Long, Integer> votes, int limit) {
-		List<Map.Entry<Long, Integer>> entries = new ArrayList<>(votes.entrySet());
-		entries.sort(Map.Entry.<Long, Integer>comparingByValue().reversed());
-		List<Long> offsets = new ArrayList<>();
-		for (int i = 0; i < entries.size() && i < limit; i++) {
-			offsets.add(entries.get(i).getKey());
+		Comparator<Map.Entry<Long, Integer>> order = Map.Entry.<Long, Integer>comparingByValue().reversed()
+				.thenComparing(Map.Entry.comparingByKey());
+		PriorityQueue<Map.Entry<Long, Integer>> best = new PriorityQueue<>(order.reversed());
+		for (Map.Entry<Long, Integer> entry : votes.entrySet()) {
+			if (best.size() < limit) {
+				best.add(entry);
+			} else if (order.compare(entry, best.peek()) < 0) {
+				best.poll();
+				best.add(entry);
+			}
 		}
-		return offsets;
+		return best.stream().sorted(order).map(Map.Entry::getKey).toList();
+	}
+
+	private record Votes(Map<Long, Integer> offsets, long pairs) {
 	}
 
 	private static Match score(Volume first, List<TransformedVoxel> transformed, Transform transform, Offset offset) {

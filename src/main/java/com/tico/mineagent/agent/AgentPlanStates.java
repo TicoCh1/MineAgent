@@ -13,6 +13,10 @@ public final class AgentPlanStates {
 	private AgentPlanStates() {
 	}
 
+	public static void clearAll() {
+		STATES.clear();
+	}
+
 	public static AgentPlanSnapshot snapshot(ServerPlayer player) {
 		if (player == null) {
 			return AgentPlanSnapshot.empty();

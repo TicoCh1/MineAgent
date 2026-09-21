@@ -9,18 +9,52 @@ import java.util.Set;
 
 import net.minecraft.commands.arguments.blocks.BlockInput;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 
+import com.tico.mineagent.geometry.mesh.MeshData;
+import com.tico.mineagent.geometry.mesh.MeshData.Point;
+import com.tico.mineagent.geometry.mesh.ShapeMeshes;
+import com.tico.mineagent.geometry.mesh.MeshFitter;
 import com.tico.mineagent.history.AgentBlockChange;
 import com.tico.mineagent.history.AgentBlockSnapshot;
 import com.tico.mineagent.history.AgentEditRecord;
 import com.tico.mineagent.sandbox.SandboxSession;
 
 public final class GeometryEditService {
+	/** Apply a fully prepared mesh plan as one history record, with final-state snapshots. */
+	public static GeometryEditResult placeMesh(ServerLevel level, SandboxSession sandbox,
+			java.util.Map<BlockPos, BlockState> states, com.tico.mineagent.mask.AgentMask mask,
+			long preSkippedSandbox, long preSkippedWorld, List<String> warnings, String label) {
+		if (!level.getServer().isSameThread()) throw new IllegalStateException("Mesh writes require the server thread.");
+		EditRegionLimiter.requireBudget(label, states.size());
+		EditRun run = new EditRun(level, null, sandbox, sandboxMask(sandbox), warnings, label);
+		run.addPreSkipped(preSkippedSandbox, preSkippedWorld);
+		java.util.Map<BlockPos, AgentBlockSnapshot> before = new java.util.LinkedHashMap<>();
+		for (BlockPos pos : states.keySet()) {
+			if (sandboxMask(sandbox).test(pos) && EditRegionLimiter.insideWorld(level, pos)) {
+				before.put(pos, AgentBlockSnapshot.capture(level, pos));
+			}
+		}
+		for (var entry : states.entrySet()) {
+			BlockPos pos = entry.getKey();
+			if (before.containsKey(pos) && mask != null && !mask.test(level, pos)) run.skipByMask();
+			else run.placeState(pos, entry.getValue());
+		}
+		// Later placements may update an earlier wall/stair. Record settled states, not intermediate templates.
+		run.changes.clear();
+		int reconciled = 0;
+		for (var entry : before.entrySet()) {
+			AgentBlockSnapshot after = AgentBlockSnapshot.capture(level, entry.getKey());
+			AgentBlockChange change = new AgentBlockChange(entry.getValue(), after);
+			if (change.changed()) run.changes.add(change);
+			if (!level.getBlockState(entry.getKey()).equals(states.get(entry.getKey()))) reconciled++;
+		}
+		if (reconciled > 0) warnings.add(reconciled + " planned mesh state(s) differ after placement/masking/neighbor updates; inspect a synchronized capture before relying on the fitted silhouette.");
+		return run.result();
+	}
 	private GeometryEditService() {
 	}
 
@@ -33,46 +67,6 @@ public final class GeometryEditService {
 
 	public static GeometryEditResult fillBox(ServerLevel level, SandboxSession sandbox, BlockInput block, BlockPos first, BlockPos second, List<String> warnings) throws CommandSyntaxException {
 		return fillBox(level, sandbox, block, first, second, warnings, "box");
-	}
-
-	public static GeometryEditResult generateExpression(ServerLevel level, SandboxSession sandbox, BlockInput block, BlockPos first, BlockPos second, WorldEditExpression expression, List<String> warnings) throws CommandSyntaxException {
-		BlockPos min = min(first, second);
-		BlockPos max = max(first, second);
-		WorldEditExpression.Bounds expressionBounds = WorldEditExpression.Bounds.of(min, max);
-		BlockState defaultState = block.getState();
-		WorldEditExpression.BlockTypeData defaultTypeData = typeData(defaultState);
-		boolean dynamicOutputBlock = expression.effects().dynamicOutputBlock();
-		WorldEditExpression.BlockSampler blockSampler = queryPos -> EditRegionLimiter.insideWorld(level, queryPos)
-				? typeData(level.getBlockState(queryPos))
-				: new WorldEditExpression.BlockTypeData(-1, -1);
-		EditRegionLimiter.ClippedBox region = EditRegionLimiter.clipBox(level, sandbox, min, max, warnings, "gen");
-		EditRun run = new EditRun(level, block, sandbox, sandboxMask(sandbox), warnings, "gen");
-		run.addPreSkipped(region.skippedOutsideSandbox(), region.skippedOutsideWorld());
-		boolean[] warnedNonFinite = {false};
-		if (region.hasBlocks()) {
-			forEachInBox(region.min(), region.max(), pos -> {
-				WorldEditExpression.EvaluationResult evaluation = expression.evaluate(pos, expressionBounds, defaultTypeData, blockSampler);
-				double value = evaluation.value();
-				if (!Double.isFinite(value)) {
-					run.skipByMask();
-					if (!warnedNonFinite[0]) {
-						warnings.add("gen expression returned NaN or infinity for at least one block; those positions were skipped.");
-						warnedNonFinite[0] = true;
-					}
-					return;
-				}
-				if (value > 0.0D) {
-					if (dynamicOutputBlock) {
-						run.placeState(pos, stateFromTypeData(evaluation.typeData(), defaultState, warnings));
-					} else {
-						run.place(pos);
-					}
-				} else {
-					run.skipByMask();
-				}
-			});
-		}
-		return run.result();
 	}
 
 	private static GeometryEditResult fillBox(ServerLevel level, SandboxSession sandbox, BlockInput block, BlockPos first, BlockPos second, List<String> warnings, String label) throws CommandSyntaxException {
@@ -96,34 +90,13 @@ public final class GeometryEditService {
 	}
 
 	public static GeometryEditResult makeEllipsoid(ServerLevel level, SandboxSession sandbox, BlockInput block, double centerX, double centerY, double centerZ, double radiusX, double radiusY, double radiusZ, List<String> warnings) throws CommandSyntaxException {
-		double effectiveRadiusX = radiusX + 0.5D;
-		double effectiveRadiusY = radiusY + 0.5D;
-		double effectiveRadiusZ = radiusZ + 0.5D;
-		int minX = floorToBlockCoordinate(centerX - effectiveRadiusX, "ellipsoid min x", warnings);
-		int maxX = ceilToBlockCoordinate(centerX + effectiveRadiusX, "ellipsoid max x", warnings);
-		int minY = floorToBlockCoordinate(centerY - effectiveRadiusY, "ellipsoid min y", warnings);
-		int maxY = ceilToBlockCoordinate(centerY + effectiveRadiusY, "ellipsoid max y", warnings);
-		int minZ = floorToBlockCoordinate(centerZ - effectiveRadiusZ, "ellipsoid min z", warnings);
-		int maxZ = ceilToBlockCoordinate(centerZ + effectiveRadiusZ, "ellipsoid max z", warnings);
-		EditRegionLimiter.ClippedBox region = EditRegionLimiter.clipBox(level, sandbox, new BlockPos(minX, minY, minZ), new BlockPos(maxX, maxY, maxZ), warnings, "ellipsoid");
-
-		EditRun run = new EditRun(level, block, sandbox, sandboxMask(sandbox), warnings, "ellipsoid");
-		run.addPreSkipped(region.skippedOutsideSandbox(), region.skippedOutsideWorld());
-		if (region.hasBlocks()) {
-			for (long y = region.min().getY(); y <= region.max().getY(); y++) {
-				double yn = (y - centerY) / effectiveRadiusY;
-				for (long z = region.min().getZ(); z <= region.max().getZ(); z++) {
-					double zn = (z - centerZ) / effectiveRadiusZ;
-					for (long x = region.min().getX(); x <= region.max().getX(); x++) {
-						double xn = (x - centerX) / effectiveRadiusX;
-						if (lengthSq(xn, yn, zn) <= 1.0D) {
-							run.place(new BlockPos((int) x, (int) y, (int) z));
-						}
-					}
-				}
-			}
-		}
-		return run.result();
+		// Manual command coordinates retain their block-center convention. The occupancy
+		// geometry now follows MoreScript, intentionally replacing the old analytic voxel test.
+		var data = new ShapeMeshes.ShapeData(); data.radius = 1;
+		MeshData mesh = ShapeMeshes.create("sphere", data).transform(
+				new Point(centerX + .5, centerY + .5, centerZ + .5),
+				new Point(radiusX + .5, radiusY + .5, radiusZ + .5), new Point(0, 0, 0));
+		return placeCoarseMesh(level, sandbox, block, mesh, warnings, "ellipsoid");
 	}
 
 	public static GeometryEditResult makeEllipsoidInBox(ServerLevel level, SandboxSession sandbox, BlockInput block, BlockPos first, BlockPos second, List<String> warnings) throws CommandSyntaxException {
@@ -139,25 +112,38 @@ public final class GeometryEditService {
 	}
 
 	public static GeometryEditResult makeCylinder(ServerLevel level, SandboxSession sandbox, BlockInput block, BlockPos center, GeometryAxisDirection axisDirection, int height, double radius, List<String> warnings) throws CommandSyntaxException {
-		double effectiveRadius = radius + 0.5D;
-		int ceilRadius = ceilToBlockCoordinate(effectiveRadius, "cylinder radius", warnings);
-
 		Direction direction = axisDirection.direction();
-		Direction.Axis axis = direction.getAxis();
-		EditRegionLimiter.Box rawBounds = cylinderBounds(center, direction, height, ceilRadius, warnings);
-		EditRegionLimiter.ClippedBox region = EditRegionLimiter.clipBox(level, sandbox, rawBounds.min(), rawBounds.max(), warnings, "cylinder");
-		EditRun run = new EditRun(level, block, sandbox, sandboxMask(sandbox), warnings, "cylinder");
+		Point rotation = switch (direction) {
+			case EAST -> new Point(0, 0, -90);
+			case WEST -> new Point(0, 0, 90);
+			case SOUTH -> new Point(0, 90, 0);
+			case NORTH -> new Point(0, -90, 0);
+			case DOWN -> new Point(0, 0, 180);
+			case UP -> new Point(0, 0, 0);
+		};
+		var data = new ShapeMeshes.ShapeData(); data.radius = 1; data.height = 1;
+		double halfOffset = (height - 1) / 2.0;
+		MeshData mesh = ShapeMeshes.create("cylinder", data).transform(
+				new Point(center.getX() + .5 + direction.getStepX() * halfOffset,
+						center.getY() + .5 + direction.getStepY() * halfOffset,
+						center.getZ() + .5 + direction.getStepZ() * halfOffset),
+				new Point(radius + .5, height, radius + .5), rotation);
+		return placeCoarseMesh(level, sandbox, block, mesh, warnings, "cylinder");
+	}
+
+	/** Manual shape commands share the same bounded occupancy engine as the MCP tools. */
+	private static GeometryEditResult placeCoarseMesh(ServerLevel level, SandboxSession sandbox, BlockInput block,
+			MeshData mesh, List<String> warnings, String label) throws CommandSyntaxException {
+		Point lo = mesh.min(), hi = mesh.max();
+		BlockPos min = new BlockPos((int) Math.floor(lo.x()), (int) Math.floor(lo.y()), (int) Math.floor(lo.z()));
+		BlockPos max = new BlockPos((int) Math.ceil(hi.x()) - 1, (int) Math.ceil(hi.y()) - 1, (int) Math.ceil(hi.z()) - 1);
+		var region = EditRegionLimiter.clipBox(level, sandbox, min, max, warnings, label);
+		EditRun run = new EditRun(level, block, sandbox, sandboxMask(sandbox), warnings, label);
 		run.addPreSkipped(region.skippedOutsideSandbox(), region.skippedOutsideWorld());
 		if (region.hasBlocks()) {
-			for (long y = region.min().getY(); y <= region.max().getY(); y++) {
-				for (long z = region.min().getZ(); z <= region.max().getZ(); z++) {
-					for (long x = region.min().getX(); x <= region.max().getX(); x++) {
-						if (insideCylinder(x, y, z, center, direction, axis, height, effectiveRadius)) {
-							run.place(new BlockPos((int) x, (int) y, (int) z));
-						}
-					}
-				}
-			}
+			var result = MeshFitter.voxelize(mesh, region.min().getX(), region.min().getY(), region.min().getZ(),
+					region.max().getX(), region.max().getY(), region.max().getZ(), 0, false);
+			for (var cell : result.cells()) run.place(new BlockPos(cell.x(), cell.y(), cell.z()));
 		}
 		return run.result();
 	}
@@ -182,6 +168,8 @@ public final class GeometryEditService {
 		double length = Math.max(1.0D, polylineLength(points));
 		long sampleCount = Math.max(1L, (long) Math.ceil(length * 10.0D));
 		EditRegionLimiter.requireBudget("curve sampling", sampleCount);
+		long workPerSample = effectiveDegree == 3 ? 1L : EditRegionLimiter.saturatedMultiply(effectiveDegree + 1L, effectiveDegree + 1L);
+		EditRegionLimiter.requireBudget("curve interpolation", EditRegionLimiter.saturatedMultiply(sampleCount + 1L, workPerSample));
 		int samples = (int) sampleCount;
 
 		List<Vec3> nodes = centered(points);
@@ -249,6 +237,9 @@ public final class GeometryEditService {
 	}
 
 	private static Set<BlockPos> ballooned(Set<BlockPos> positions, double radius) {
+		if (radius == 0.0D) {
+			return positions;
+		}
 		Set<BlockPos> result = new HashSet<>();
 		int ceilRadius = (int) Math.ceil(radius);
 		double radiusSquare = radius * radius;
@@ -364,11 +355,7 @@ public final class GeometryEditService {
 	}
 
 	private static GeometryMask sandboxMask(SandboxSession sandbox) {
-		BlockPos min = sandbox.editMin();
-		BlockPos max = sandbox.editMax();
-		return pos -> pos.getX() >= min.getX() && pos.getX() <= max.getX()
-				&& pos.getY() >= min.getY() && pos.getY() <= max.getY()
-				&& pos.getZ() >= min.getZ() && pos.getZ() <= max.getZ();
+		return pos -> sandbox.allowsEditPosition(pos.getX(), pos.getY(), pos.getZ());
 	}
 
 	private static int endpointOffset(int size) {
@@ -377,14 +364,6 @@ public final class GeometryEditService {
 
 	private static int endpoint(int origin, int size, String name, List<String> warnings) {
 		return EditRegionLimiter.clampToBlockCoordinate((long) origin + endpointOffset(size), name, warnings);
-	}
-
-	private static int floorToBlockCoordinate(double value, String name, List<String> warnings) {
-		return EditRegionLimiter.clampToBlockCoordinate((long) Math.floor(value), name, warnings);
-	}
-
-	private static int ceilToBlockCoordinate(double value, String name, List<String> warnings) {
-		return EditRegionLimiter.clampToBlockCoordinate((long) Math.ceil(value), name, warnings);
 	}
 
 	private static double midpoint(int min, int max) {
@@ -396,61 +375,6 @@ public final class GeometryEditService {
 		long dy = Math.abs((long) second.getY() - first.getY());
 		long dz = Math.abs((long) second.getZ() - first.getZ());
 		return Math.max(Math.max(dx, dy), dz) + 1L;
-	}
-
-	private static EditRegionLimiter.Box cylinderBounds(BlockPos center, Direction direction, int height, int ceilRadius, List<String> warnings) {
-		long endX = center.getX() + (long) direction.getStepX() * (height - 1L);
-		long endY = center.getY() + (long) direction.getStepY() * (height - 1L);
-		long endZ = center.getZ() + (long) direction.getStepZ() * (height - 1L);
-		long minX = Math.min(center.getX(), endX);
-		long minY = Math.min(center.getY(), endY);
-		long minZ = Math.min(center.getZ(), endZ);
-		long maxX = Math.max(center.getX(), endX);
-		long maxY = Math.max(center.getY(), endY);
-		long maxZ = Math.max(center.getZ(), endZ);
-		if (direction.getAxis() != Direction.Axis.X) {
-			minX -= ceilRadius;
-			maxX += ceilRadius;
-		}
-		if (direction.getAxis() != Direction.Axis.Y) {
-			minY -= ceilRadius;
-			maxY += ceilRadius;
-		}
-		if (direction.getAxis() != Direction.Axis.Z) {
-			minZ -= ceilRadius;
-			maxZ += ceilRadius;
-		}
-		return new EditRegionLimiter.Box(
-				new BlockPos(
-						EditRegionLimiter.clampToBlockCoordinate(minX, "cylinder min x", warnings),
-						EditRegionLimiter.clampToBlockCoordinate(minY, "cylinder min y", warnings),
-						EditRegionLimiter.clampToBlockCoordinate(minZ, "cylinder min z", warnings)),
-				new BlockPos(
-						EditRegionLimiter.clampToBlockCoordinate(maxX, "cylinder max x", warnings),
-						EditRegionLimiter.clampToBlockCoordinate(maxY, "cylinder max y", warnings),
-						EditRegionLimiter.clampToBlockCoordinate(maxZ, "cylinder max z", warnings)));
-	}
-
-	private static boolean insideCylinder(long x, long y, long z, BlockPos center, Direction direction, Direction.Axis axis, int height, double effectiveRadius) {
-		double axial = switch (axis) {
-			case X -> (x - center.getX()) * direction.getStepX();
-			case Y -> (y - center.getY()) * direction.getStepY();
-			case Z -> (z - center.getZ()) * direction.getStepZ();
-		};
-		if (axial < 0.0D || axial >= height) {
-			return false;
-		}
-		double a = switch (axis) {
-			case X -> y - center.getY();
-			case Y -> x - center.getX();
-			case Z -> x - center.getX();
-		};
-		double b = switch (axis) {
-			case X -> z - center.getZ();
-			case Y -> z - center.getZ();
-			case Z -> y - center.getY();
-		};
-		return lengthSq(a / effectiveRadius, b / effectiveRadius) <= 1.0D;
 	}
 
 	private static void forEachInBox(BlockPos min, BlockPos max, BlockConsumer consumer) throws CommandSyntaxException {
@@ -477,37 +401,8 @@ public final class GeometryEditService {
 				Math.max(first.getZ(), second.getZ()));
 	}
 
-	private static double lengthSq(double x, double y) {
-		return x * x + y * y;
-	}
-
 	private static double lengthSq(double x, double y, double z) {
 		return x * x + y * y + z * z;
-	}
-
-	private static WorldEditExpression.BlockTypeData typeData(BlockState state) {
-		Block block = state.getBlock();
-		int type = BuiltInRegistries.BLOCK.getId(block);
-		List<BlockState> states = block.getStateDefinition().getPossibleStates();
-		int data = states.indexOf(state);
-		return new WorldEditExpression.BlockTypeData(type, Math.max(0, data));
-	}
-
-	private static BlockState stateFromTypeData(WorldEditExpression.BlockTypeData typeData, BlockState fallback, List<String> warnings) {
-		Block block = BuiltInRegistries.BLOCK.byId(typeData.type());
-		if (block == null) {
-			warnings.add("gen expression produced unknown type id " + typeData.type() + "; used the target block state instead.");
-			return fallback;
-		}
-		List<BlockState> states = block.getStateDefinition().getPossibleStates();
-		if (states.isEmpty()) {
-			return block.defaultBlockState();
-		}
-		if (typeData.data() < 0 || typeData.data() >= states.size()) {
-			warnings.add("gen expression produced state data " + typeData.data() + " outside block " + BuiltInRegistries.BLOCK.getKey(block) + " state range 0.." + (states.size() - 1) + "; used that block's default state.");
-			return block.defaultBlockState();
-		}
-		return states.get(typeData.data());
 	}
 
 	private interface BlockConsumer {
@@ -529,7 +424,6 @@ public final class GeometryEditService {
 		private final BlockInput block;
 		private final SandboxSession sandbox;
 		private final GeometryMask hardMask;
-		private final Set<Long> visited = new HashSet<>();
 		private final List<String> warnings;
 		private final String label;
 		private final List<AgentBlockChange> changes = new ArrayList<>();
@@ -558,10 +452,6 @@ public final class GeometryEditService {
 		}
 
 		private void place(BlockPos pos) {
-			if (!visited.add(pos.asLong())) {
-				return;
-			}
-
 			candidates = EditRegionLimiter.saturatedAdd(candidates, 1L);
 			if (!hardMask.test(pos)) {
 				skippedOutsideSandbox = EditRegionLimiter.saturatedAdd(skippedOutsideSandbox, 1L);
@@ -587,10 +477,6 @@ public final class GeometryEditService {
 		}
 
 		private void placeState(BlockPos pos, BlockState state) {
-			if (!visited.add(pos.asLong())) {
-				return;
-			}
-
 			candidates = EditRegionLimiter.saturatedAdd(candidates, 1L);
 			if (!hardMask.test(pos)) {
 				skippedOutsideSandbox = EditRegionLimiter.saturatedAdd(skippedOutsideSandbox, 1L);

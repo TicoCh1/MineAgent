@@ -62,6 +62,11 @@ public final class ClientCaptureLog {
 				StandardOpenOption.APPEND);
 	}
 
+    public static synchronized void appendArtifact(JsonObject metadata) throws IOException {
+        Path directory=Minecraft.getInstance().gameDirectory.toPath().resolve("mineagent-logs/captures");
+        Files.writeString(directory.resolve("captures.jsonl"),GSON.toJson(metadata)+System.lineSeparator(),StandardCharsets.UTF_8,StandardOpenOption.CREATE,StandardOpenOption.APPEND);
+    }
+
 	private static String safeFilePart(String value) {
 		String safe = value == null ? "" : value.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9._-]", "_");
 		return safe.isBlank() ? "capture" : safe;

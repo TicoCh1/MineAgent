@@ -21,7 +21,6 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import net.minecraft.commands.CommandBuildContext;
@@ -30,6 +29,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 
 import com.tico.mineagent.MineAgent;
+import com.tico.mineagent.util.ServerTasks;
 import com.tico.mineagent.agent.AgentHostMode;
 import com.tico.mineagent.agent.AgentHostModes;
 import com.tico.mineagent.agent.AgentImageAttachment;
@@ -49,7 +49,7 @@ public final class MineAgentMcpServer {
 
 	private HttpServer httpServer;
 	private ExecutorService httpExecutor;
-	private ActiveSession activeSession;
+	private volatile ActiveSession activeSession;
 	private int port = DEFAULT_PORT;
 
 	private MineAgentMcpServer() {
@@ -62,7 +62,7 @@ public final class MineAgentMcpServer {
 	public synchronized StartResult start(ServerPlayer player, CommandBuildContext registryAccess, int requestedPort) {
 		int resolvedPort = requestedPort <= 0 ? DEFAULT_PORT : requestedPort;
 		MinecraftServer server = ((ServerLevel) player.level()).getServer();
-		activeSession = new ActiveSession(server, player.getUUID(), registryAccess);
+		activeSession = new ActiveSession(server, player.getUUID(), registryAccess, MineAgentMcpRegistry.create(registryAccess));
 		AgentHostModes.set(player, AgentHostMode.EXTERNAL);
 
 		if (httpServer != null && port == resolvedPort) {
@@ -70,7 +70,7 @@ public final class MineAgentMcpServer {
 		}
 		if (httpServer != null) {
 			stop();
-			activeSession = new ActiveSession(server, player.getUUID(), registryAccess);
+			activeSession = new ActiveSession(server, player.getUUID(), registryAccess, MineAgentMcpRegistry.create(registryAccess));
 			AgentHostModes.set(player, AgentHostMode.EXTERNAL);
 		}
 
@@ -223,7 +223,7 @@ public final class MineAgentMcpServer {
 		serverInfo.addProperty("name", "mineagent");
 		serverInfo.addProperty("version", "1.0.0");
 		result.add("serverInfo", serverInfo);
-		result.addProperty("instructions", "MineAgent exposes Minecraft sandboxed building tools plus small read-only resources. Project/design resources are scoped to the active target player's UUID; hosts should read projects://index and select an active project before design work. Use mineagent_block_palette_query for palette search. The built-in MineAgent host enforces screenshot cadence; external MCP hosts can call capture tools but cadence is not enforced yet.");
+		result.addProperty("instructions", "MineAgent exposes Minecraft building tools plus small read-only resources. Read sandbox://current for the selected permission mode: full requires no selection and has no sandbox or spatial edit boundary; other modes enforce sandbox bounds. World limits and work budgets still apply. Project/design resources are scoped to the active target player's UUID; hosts should read projects://index and select an active project before design work. Use mineagent_block_palette_query for palette search. mineagent_orthographic_capture returns one parallel/axonometric image using explicit target, yaw_degrees, pitch_degrees, view_height, width and height, independent of sandbox bounds. mineagent_depth_capture adds GPU depth PNG/PFM/calibration; virtual and parallel cameras also accept include_depth. mineagent_section_capture uses an independent camera, bounded read region and cutting plane, without world edits. Choose viewpoints freely; no fixed startup images or eight-view set is generated. The built-in MineAgent host enforces screenshot cadence; external MCP hosts can call capture tools but cadence is not enforced yet.");
 		return result;
 	}
 
@@ -261,6 +261,7 @@ public final class MineAgentMcpServer {
 				session.server(),
 				session.playerId(),
 				session.registryAccess(),
+				session.registry().toolsByName(),
 				name,
 				arguments);
 
@@ -336,7 +337,7 @@ public final class MineAgentMcpServer {
 	private JsonObject readResourceOnServerThread(MineAgentMcpResource resource) throws Exception {
 		ActiveSession session = requireSession();
 		CompletableFuture<JsonObject> future = new CompletableFuture<>();
-		session.server().execute(() -> {
+		ServerTasks.dispatch(session.server(), future, () -> activeSession != session, () -> {
 			try {
 				ServerPlayer player = session.server().getPlayerList().getPlayer(session.playerId());
 				if (player == null) {
@@ -350,7 +351,7 @@ public final class MineAgentMcpServer {
 			}
 		});
 		try {
-			return future.get(12, TimeUnit.SECONDS);
+			return ServerTasks.await(future, 12);
 		} catch (TimeoutException exception) {
 			throw new IllegalStateException("Timed out while reading MineAgent MCP resource " + resource.uri() + ".", exception);
 		}
@@ -358,7 +359,7 @@ public final class MineAgentMcpServer {
 
 	private MineAgentMcpRegistry registry() {
 		ActiveSession session = requireSession();
-		return MineAgentMcpRegistry.create(session.registryAccess());
+		return session.registry();
 	}
 
 	private MineAgentMcpResource resourceByUri(String uri) {
@@ -462,7 +463,7 @@ public final class MineAgentMcpServer {
 	public record StartResult(boolean ok, String message, int port, String url) {
 	}
 
-	private record ActiveSession(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess) {
+	private record ActiveSession(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess, MineAgentMcpRegistry registry) {
 	}
 
 	private static final class JsonRpcException extends RuntimeException {

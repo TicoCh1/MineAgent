@@ -36,6 +36,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 
 import com.tico.mineagent.MineAgent;
+import com.tico.mineagent.util.ServerTasks;
 import com.tico.mineagent.agent.AgentConfigStore;
 import com.tico.mineagent.agent.AgentCredentials;
 import com.tico.mineagent.agent.AgentHostMode;
@@ -60,7 +61,7 @@ public final class MineAgentWebHost {
 
 	private HttpServer httpServer;
 	private ExecutorService httpExecutor;
-	private ActiveSession activeSession;
+	private volatile ActiveSession activeSession;
 	private int port = DEFAULT_PORT;
 
 	private MineAgentWebHost() {
@@ -293,6 +294,9 @@ public final class MineAgentWebHost {
 
 	private JsonObject project(ServerPlayer player, SandboxSession sandbox, JsonObject body) throws IOException {
 		String action = optionalString(body, "action", "select");
+		if (!java.util.Set.of("select", "create", "rename").contains(action)) {
+			throw new IllegalArgumentException("Project action must be select, create, or rename.");
+		}
 		String projectId = optionalString(body, "project_id", "");
 		String title = optionalString(body, "title", "");
 		if ("create".equals(action) && projectId.isBlank()) {
@@ -337,9 +341,9 @@ public final class MineAgentWebHost {
 			return result;
 		}
 
-		BlockPos min = pos(body.getAsJsonObject("min"));
-		BlockPos max = pos(body.getAsJsonObject("max"));
 		SandboxPermissionMode permission = permission(body, sandbox.permissionMode());
+		BlockPos min = permission == SandboxPermissionMode.FULL ? null : pos(body.getAsJsonObject("min"));
+		BlockPos max = permission == SandboxPermissionMode.FULL ? null : pos(body.getAsJsonObject("max"));
 		JsonObject result;
 		if ("global".equals(scope)) {
 			result = SandboxConfigStore.saveGlobal(player, sandbox, min, max, permission, apply);
@@ -356,10 +360,9 @@ public final class MineAgentWebHost {
 	private JsonObject permission(ServerPlayer player, SandboxSession sandbox, JsonObject body) throws IOException {
 		SandboxPermissionMode mode = permission(body, sandbox.permissionMode());
 		sandbox.setPermissionMode(mode);
-		JsonObject saved = new JsonObject();
-		if (sandbox.hasCompleteBounds()) {
-			saved = SandboxConfigStore.saveProject(player, sandbox, sandbox.min(), sandbox.max(), mode, true);
-		}
+		JsonObject saved = SandboxConfigStore.saveProject(player, sandbox,
+				sandbox.hasCompleteBounds() ? sandbox.min() : null,
+				sandbox.hasCompleteBounds() ? sandbox.max() : null, mode, false);
 		SandboxSessions.sync(player);
 		AgentLogBuffer.add(player, "ok", "Sandbox permission mode set to " + mode.label() + ".");
 		JsonObject object = new JsonObject();
@@ -370,6 +373,9 @@ public final class MineAgentWebHost {
 	}
 
 	private JsonObject startAgent(ServerPlayer player, SandboxSession sandbox, ActiveSession session, JsonObject body) throws IOException {
+		if (AgentRuntime.instance().isRunning(player)) {
+			throw new ApiException(409, "MineAgent is already running. Stop it before starting another project.");
+		}
 		AgentProviderType provider = requireProvider(body);
 		String model = optionalString(body, "model", "");
 		String apiKey = optionalString(body, "api_key", "");
@@ -449,7 +455,7 @@ public final class MineAgentWebHost {
 	private <T> T withPlayer(PlayerAction<T> action) throws Exception {
 		ActiveSession session = requireSession();
 		CompletableFuture<T> future = new CompletableFuture<>();
-		session.server().execute(() -> {
+		ServerTasks.dispatch(session.server(), future, () -> activeSession != session, () -> {
 			try {
 				ServerPlayer player = session.server().getPlayerList().getPlayer(session.playerId());
 				if (player == null) {
@@ -467,9 +473,17 @@ public final class MineAgentWebHost {
 			}
 		});
 		try {
-			return future.get(20, TimeUnit.SECONDS);
+			return ServerTasks.await(future, 20);
+		} catch (java.util.concurrent.ExecutionException exception) {
+			if (exception.getCause() instanceof IllegalArgumentException invalid) {
+				throw new ApiException(400, invalid.getMessage());
+			}
+			if (exception.getCause() instanceof ApiException api) {
+				throw api;
+			}
+			throw exception;
 		} catch (TimeoutException exception) {
-			throw new IllegalStateException("Timed out while serving MineAgent Web UI request.", exception);
+			throw new ApiException(504, "Timed out while serving MineAgent Web UI request.");
 		}
 	}
 
@@ -702,7 +716,7 @@ public final class MineAgentWebHost {
 			          <div class="composer">
 			            <textarea id="prompt" placeholder="Message MineAgent..."></textarea>
 			            <div class="composerbar">
-			              <div class="projectChip"><span id="projectTitle">Project</span><select id="permissionQuick" class="miniSelect" title="Sandbox permission"><option value="strict">Strict sandbox</option><option value="manual_expand">Manual expand</option><option value="auto_expand_air">Auto expand air</option></select></div>
+			              <div class="projectChip"><span id="projectTitle">Project</span><select id="permissionQuick" class="miniSelect" title="Sandbox permission"><option value="strict">Strict sandbox</option><option value="manual_expand">Manual expand</option><option value="auto_expand_air">Auto expand air</option><option value="full">Full world access</option></select></div>
 			              <div class="actions">
 			                <button class="secondary" onclick="stopRun()">Stop</button>
 			                <button class="primary" onclick="startRun()">Send</button>
@@ -744,7 +758,7 @@ public final class MineAgentWebHost {
 			      <select id="permissionSettings">
 			        <option value="strict">Strict sandbox</option>
 			        <option value="manual_expand">Manual expand</option>
-			        <option value="auto_expand_air">Auto expand air</option>
+			        <option value="auto_expand_air">Auto expand air</option><option value="full">Full world access</option>
 			      </select>
 			      <div class="row3">
 			        <div><label>Min X</label><input id="minX" type="number"></div>
@@ -791,10 +805,10 @@ public final class MineAgentWebHost {
 			      const current=list.find(p=>p.id===selectedProject);
 			      $('projectTitle').textContent=current?.title||selectedProject||active||'New project';
 			      const s=state.sandbox.active_session||{};
-			      $('runStatus').innerHTML=`<div>Project: <b>${esc(s.active_project_id||active)}</b></div><div>Bounds: <b>${s.complete?esc(s.bounds):'incomplete'}</b></div><div>Permission: <b>${esc(s.permission_mode||'strict')}</b></div><div>Provider: <b>${esc(state.config.provider||'openai')} ${esc(state.config.model||'')}</b></div><div>Steps: <b>${state.completed_steps||0}</b></div>`;
+			      $('runStatus').innerHTML=`<div>Project: <b>${esc(s.active_project_id||active)}</b></div><div>Bounds: <b>${s.permission_mode==='full'?'unrestricted':s.complete?esc(s.bounds):'incomplete'}</b></div><div>Permission: <b>${esc(s.permission_mode||'strict')}</b></div><div>Provider: <b>${esc(state.config.provider||'openai')} ${esc(state.config.model||'')}</b></div><div>Steps: <b>${state.completed_steps||0}</b></div>`;
 			      $('projectSettings').innerHTML=current?`<div>Active project: <b>${esc(current.id)}</b></div><div>Mode: <b>${newProject?'fresh new run':'continue saved project'}</b></div>`:'<div>No active project.</div>';
 			      if(!titleTouched) $('projectTitleEdit').value=current?.title||'';
-			      $('sandboxStatus').innerHTML=`<div>Active bounds: <b>${s.complete?esc(s.bounds):'incomplete'}</b></div><div>Global sandbox: <b>${state.sandbox.global.exists?'saved':'none'}</b></div><div>Project sandbox: <b>${state.sandbox.project.exists?'saved':'none'}</b></div>`;
+			      $('sandboxStatus').innerHTML=`<div>Active bounds: <b>${s.permission_mode==='full'?'unrestricted':s.complete?esc(s.bounds):'incomplete'}</b></div><div>Global sandbox: <b>${state.sandbox.global.exists?'saved':'none'}</b></div><div>Project sandbox: <b>${state.sandbox.project.exists?'saved':'none'}</b></div>`;
 			      if(!permissionDirty) syncPermissionSelects(s.permission_mode||'strict');
 			      if(s.complete && !boundsTouched){ fillBounds(s.min,s.max); }
 			      $('plan').textContent=formatPlan(state.plan||{});
@@ -815,7 +829,7 @@ public final class MineAgentWebHost {
 			    async function saveApiConfig(){ try{ await api('/api/configure',{provider:$('provider').value,model:$('model').value,api_key:$('apiKey').value.trim()}); $('apiKey').value=''; await refresh(); }catch(e){ log(e.message); } }
 			    async function savePermission(mode){ try{ permissionDirty=true; syncPermissionSelects(mode); await api('/api/permission',{permission_mode:mode}); permissionDirty=false; await refresh(); }catch(e){ permissionDirty=false; log(e.message); } }
 			    async function saveProjectTitle(){ try{ if(!selectedProject){ throw new Error('No project selected.'); } const keepFresh=newProject; const title=$('projectTitleEdit').value.trim(); await api('/api/project',{action:'rename',project_id:selectedProject,title}); newProject=keepFresh; titleTouched=false; await refresh(); }catch(e){ log(e.message); } }
-			    async function saveSandbox(scope){ try{ const b=bounds(); await api('/api/sandbox',{scope,source:'manual',...b,permission_mode:currentPermission(),apply:true}); boundsTouched=false; await refresh(); }catch(e){ log(e.message); } }
+			    async function saveSandbox(scope){ try{ const b=currentPermission()==='full'?{}:bounds(); await api('/api/sandbox',{scope,source:'manual',...b,permission_mode:currentPermission(),apply:true}); boundsTouched=false; await refresh(); }catch(e){ log(e.message); } }
 			    async function startRun(){ try{ const projectId=(selectedProject||state.projects.active_project_id||'').trim(); const editedTitle=$('projectTitleEdit').value.trim(); const title=newProject&&editedTitle&&editedTitle!=='New MineAgent Project'?editedTitle:''; const result=await api('/api/start',{provider:$('provider').value,model:$('model').value,api_key:$('apiKey').value.trim(),project_id:projectId,title,create_project:false,continue_project:!newProject,prompt:$('prompt').value.trim()}); $('apiKey').value=''; $('prompt').value=''; selectedProject=result.project_id||projectId; newProject=false; titleTouched=false; await refresh(); }catch(e){ log(e.message); } }
 			    async function stopRun(){ try{ await api('/api/stop',{}); await refresh(); }catch(e){ log(e.message); } }
 			    async function approve(){ try{ await api('/api/approve',{}); await refresh(); }catch(e){ log(e.message); } }

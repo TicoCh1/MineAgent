@@ -70,6 +70,16 @@ public final class MineAgentNetworking {
 		ServerPlayNetworking.registerGlobalReceiver(GpuCaptureResultPayload.ID, MineAgentNetworking::handleGpuCaptureResult);
 	}
 
+	public static void clearPendingRequests() {
+		PENDING_RAYCASTS.values().forEach(future -> future.cancel(false));
+		PENDING_GPU_CAPTURES.values().forEach(future -> future.cancel(false));
+		PENDING_CLIENT_SYNCS.values().forEach(future -> future.cancel(false));
+		PENDING_RAYCASTS.clear();
+		PENDING_GPU_CAPTURES.clear();
+		PENDING_CLIENT_SYNCS.clear();
+		commandBuildContext = null;
+	}
+
 	public static void setCommandBuildContext(CommandBuildContext registryAccess) {
 		commandBuildContext = registryAccess;
 	}
@@ -169,39 +179,15 @@ public final class MineAgentNetworking {
 		CompletableFuture<GpuCaptureResultPayload> future = new CompletableFuture<>();
 		PENDING_GPU_CAPTURES.put(requestId, future);
 		future.orTimeout(120, TimeUnit.SECONDS).whenComplete((result, throwable) -> PENDING_GPU_CAPTURES.remove(requestId));
-		ServerPlayNetworking.send(player, new GpuCaptureRequestPayload(
-				requestId,
-				request.captureType(),
-				request.width(),
-				request.height(),
-				request.fovDegrees(),
-				request.cameraX(),
-				request.cameraY(),
-				request.cameraZ(),
-				request.yawDegrees(),
-				request.pitchDegrees(),
-				request.sandboxMin(),
-				request.sandboxMax()));
-		sendAgentLog(player, "ui", "MineAgent requested " + request.captureType() + " GPU capture at " + request.width() + "x" + request.height() + " / " + request.fovDegrees() + " degree FOV.");
+		ServerPlayNetworking.send(player, request.withRequestId(requestId));
+		sendAgentLog(player, "ui", "MineAgent requested " + request.captureType() + " GPU capture at " + request.width() + "x" + request.height() + " / " + (GpuCaptureRequestPayload.ORTHOGRAPHIC.equals(request.captureType()) ? request.viewHeight() + " block view height." : request.fovDegrees() + " degree FOV."));
 		return future;
 	}
 
 	public static void requestClientGpuCapture(ServerPlayer player, GpuCaptureRequestPayload request) {
 		if (ServerPlayNetworking.canSend(player, GpuCaptureRequestPayload.ID)) {
-			ServerPlayNetworking.send(player, new GpuCaptureRequestPayload(
-					0,
-					request.captureType(),
-					request.width(),
-					request.height(),
-					request.fovDegrees(),
-					request.cameraX(),
-					request.cameraY(),
-					request.cameraZ(),
-					request.yawDegrees(),
-					request.pitchDegrees(),
-					request.sandboxMin(),
-					request.sandboxMax()));
-			sendAgentLog(player, "ui", "MineAgent " + request.captureType() + " GPU capture requested at " + request.width() + "x" + request.height() + " / " + request.fovDegrees() + " degree FOV.");
+			ServerPlayNetworking.send(player, request.withRequestId(0));
+			sendAgentLog(player, "ui", "MineAgent " + request.captureType() + " GPU capture requested at " + request.width() + "x" + request.height() + " / " + (GpuCaptureRequestPayload.ORTHOGRAPHIC.equals(request.captureType()) ? request.viewHeight() + " block view height." : request.fovDegrees() + " degree FOV."));
 			return;
 		}
 
@@ -248,6 +234,11 @@ public final class MineAgentNetworking {
 		AgentProviderType provider = AgentProviderType.byId(payload.providerId().trim());
 		if (provider == null) {
 			sendAgentLog(player, "error", "MineAgent start rejected: provider must be openai or claude.");
+			return;
+		}
+
+		if (AgentRuntime.instance().isRunning(player)) {
+			sendAgentLog(player, "error", "MineAgent is already running. Stop it before starting another project.");
 			return;
 		}
 
@@ -335,6 +326,7 @@ public final class MineAgentNetworking {
 
 		SandboxSession sandbox = SandboxSessions.get(player);
 		sandbox.setPermissionMode(mode);
+		SandboxSessions.sync(player);
 		sendAgentLog(player, "ok", "Sandbox permission mode set to " + mode.label() + ".");
 		sendAgentState(player);
 	}

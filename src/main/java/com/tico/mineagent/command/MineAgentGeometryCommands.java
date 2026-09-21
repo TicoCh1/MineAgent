@@ -225,7 +225,7 @@ public final class MineAgentGeometryCommands {
 
 	private static SandboxSession requireCompleteSandbox(ServerPlayer player) throws CommandSyntaxException {
 		SandboxSession session = SandboxSessions.get(player);
-		if (!session.hasCompleteBounds()) {
+		if (!session.canEdit()) {
 			throw INCOMPLETE_SANDBOX.create();
 		}
 		return session;

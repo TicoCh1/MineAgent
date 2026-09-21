@@ -60,6 +60,44 @@ java {
 	targetCompatibility = JavaVersion.VERSION_21
 }
 
+// Dependency-free regression checks for parsing, scheduling, and local storage.
+tasks.register('regressionTest', JavaExec) {
+	group = 'verification'
+	description = 'Runs MineAgent regression checks without starting Minecraft or calling providers.'
+	dependsOn testClasses
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass = 'com.tico.mineagent.RegressionSuite'
+	enableAssertions = true
+	workingDir = layout.buildDirectory.dir('regression-test').get().asFile
+	doFirst { workingDir.mkdirs() }
+}
+
+tasks.named('test') {
+	exclude '**/RegressionSuite*'
+	exclude '**/MeshRegressionTests*'
+	exclude '**/PythonRegressionTests*'
+    exclude '**/CaptureRegressionTests*'
+}
+
+// Opt-in hardware smoke test. Creates an invisible OpenGL context, never opens a game world.
+sourceSets {
+    captureTest {
+        compileClasspath += sourceSets.main.output + sourceSets.client.output + sourceSets.client.compileClasspath
+        runtimeClasspath += output + compileClasspath + sourceSets.client.runtimeClasspath
+    }
+}
+tasks.register('captureGpuTest', JavaExec) {
+    group = 'verification'
+    description = 'Checks private capture targets, shaders and metric depth on the local GPU.'
+    dependsOn captureTestClasses, clientClasses
+    classpath = sourceSets.captureTest.runtimeClasspath
+    mainClass = 'com.tico.mineagent.client.capture.CaptureGpuSmokeTest'
+}
+
+tasks.named('check') {
+	dependsOn regressionTest
+}
+
 jar {
 	def projectName = project.name
 	inputs.property "projectName", projectName
@@ -67,6 +105,11 @@ jar {
 	from("LICENSE") {
 		rename { "${it}_$projectName"}
 	}
+	from("THIRD_PARTY_NOTICES.md")
+}
+
+tasks.named('sourcesJar') {
+	from('THIRD_PARTY_NOTICES.md')
 }
 
 // configure the maven publication
