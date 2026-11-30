@@ -7,7 +7,9 @@
 		"CameraCaptureMixin",
 		"ExampleClientMixin",
 		"GameRendererCaptureMixin",
+		"LevelRendererCaptureMixin",
 		"MinecraftCaptureMixin",
+		"SectionRenderDispatcherCaptureAccessor",
 		"SpriteContentsAccessor"
 	],
 	"injectors": {

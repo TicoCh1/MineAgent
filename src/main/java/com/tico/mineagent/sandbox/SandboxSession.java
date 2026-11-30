@@ -19,6 +19,7 @@ import com.tico.mineagent.structure.StructureComponentTracker;
 
 public final class SandboxSession {
 	private static final int MAX_HISTORY_RECORDS = 32;
+	public static final long MAX_HISTORY_CHANGES = 1_048_576;
 	public static final int MAX_PROTOTYPE_VOLUME = 4096;
 	public static final int MAX_PROTOTYPE_DIMENSION = 64;
 	public static final int MAX_PROTOTYPE_EDIT_RECORDS = 128;
@@ -277,9 +278,7 @@ public final class SandboxSession {
 		requirePrototypeEditSlot(record.label());
 		undoHistory.push(record);
 		redoHistory.clear();
-		while (undoHistory.size() > MAX_HISTORY_RECORDS) {
-			undoHistory.removeLast();
-		}
+		trimHistory(undoHistory);
 		if (hasPrototypeSandbox()) {
 			prototypeEditRecords++;
 		}
@@ -296,12 +295,28 @@ public final class SandboxSession {
 	public void pushUndo(AgentEditRecord record) {
 		if (record != null && !record.empty()) {
 			undoHistory.push(record);
+			trimHistory(undoHistory);
 		}
 	}
 
 	public void pushRedo(AgentEditRecord record) {
 		if (record != null && !record.empty()) {
 			redoHistory.push(record);
+			trimHistory(redoHistory);
+		}
+	}
+
+	/** A record count alone allowed dozens of maximum-size operations to retain millions of NBT snapshots. */
+	public long retainedHistoryChanges() {
+		return java.util.stream.Stream.concat(undoHistory.stream(), redoHistory.stream()).mapToLong(record -> record.changes().size()).sum();
+	}
+
+	private void trimHistory(Deque<AgentEditRecord> preferred) {
+		while (undoHistory.size() + redoHistory.size() > MAX_HISTORY_RECORDS || retainedHistoryChanges() > MAX_HISTORY_CHANGES) {
+			Deque<AgentEditRecord> other = preferred == undoHistory ? redoHistory : undoHistory;
+			if (!preferred.isEmpty()) preferred.removeLast();
+			else if (!other.isEmpty()) other.removeLast();
+			else break;
 		}
 	}
 

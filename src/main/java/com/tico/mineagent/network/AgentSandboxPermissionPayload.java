@@ -18,10 +18,10 @@ public record AgentSandboxPermissionPayload(String mode) implements CustomPacket
 	}
 
 	private static void write(RegistryFriendlyByteBuf buffer, AgentSandboxPermissionPayload payload) {
-		buffer.writeUtf(payload.mode());
+		buffer.writeUtf(payload.mode(), 32);
 	}
 
 	private static AgentSandboxPermissionPayload read(RegistryFriendlyByteBuf buffer) {
-		return new AgentSandboxPermissionPayload(buffer.readUtf());
+		return new AgentSandboxPermissionPayload(buffer.readUtf(32));
 	}
 }

@@ -40,6 +40,14 @@ public final class MineAgentMcpResources {
 
 	public static List<MineAgentMcpResource> create() {
 		List<MineAgentMcpResource> resources = new ArrayList<>();
+		resources.add(resource("modeling://workflow", "modeling_workflow", "MineAgent geometry modelling workflow",
+				"Shared native geometry, parametric module and palette-evidence guide. No persistent Blender object/modifier API.",
+				context -> {
+					JsonObject guide = new JsonObject();
+					guide.addProperty("resource", "modeling://workflow");
+					guide.addProperty("content", com.tico.mineagent.agent.AgentModelingGuide.TEXT);
+					return guide;
+				}));
 		resources.add(resource(
 				"sandbox://current",
 				"sandbox_current",
@@ -211,6 +219,8 @@ public final class MineAgentMcpResources {
 		object.addProperty("resource", "history://recent");
 		object.addProperty("undo_records", sandbox.undoCount());
 		object.addProperty("redo_records", sandbox.redoCount());
+		object.addProperty("retained_changes", sandbox.retainedHistoryChanges());
+		object.addProperty("maximum_retained_changes", SandboxSession.MAX_HISTORY_CHANGES);
 		object.add("recent_undo", historyRecords(sandbox.undoHistorySnapshot()));
 		object.add("recent_redo", historyRecords(sandbox.redoHistorySnapshot()));
 		return object;
@@ -219,9 +229,11 @@ public final class MineAgentMcpResources {
 	private static JsonObject captures(MineAgentMcpContext context) {
 		JsonObject object = new JsonObject();
 		object.addProperty("resource", "captures://index");
-		Path indexPath = FabricLoader.getInstance().getGameDir()
+		Path indexPath = ((net.minecraft.server.level.ServerLevel) context.player().level()).getServer().getServerDirectory()
 				.resolve("mineagent-logs")
 				.resolve("captures")
+				.resolve("transfers")
+				.resolve(context.player().getUUID().toString())
 				.resolve("captures.jsonl");
 		object.addProperty("index_path", indexPath.toAbsolutePath().toString());
 		JsonArray captures = new JsonArray();
@@ -273,6 +285,12 @@ public final class MineAgentMcpResources {
 		object.addProperty("csv_resource_path", BlockPaletteIndex.resourcePath());
 		object.addProperty("row_count", palette.entryCount());
 		object.addProperty("query_tool", "mineagent_block_palette_query");
+		object.addProperty("material_analysis_resource", com.tico.mineagent.palette.MaterialPalette.RESOURCE);
+		object.add("analysis_modes", strings(List.of("materials", "nearest", "dense")));
+		object.add("color_spaces", strings(List.of("oklab", "srgb", "linear", "hsv", "hsl", "hsl-bicone", "xyz", "lab")));
+		object.add("value_modes", strings(List.of("value", "variance")));
+		object.add("geometry_classes", strings(List.of("cube", "planes", "special", "other")));
+		object.addProperty("analysis_note", "Use small paged queries. Dense cells are colour-space samples, not world placement commands. Hue is measured in turns; hue variance in turns squared.");
 		object.add("columns", strings(palette.headers()));
 		JsonObject recommended = new JsonObject();
 		recommended.addProperty("method", "tool_call");

@@ -18,6 +18,9 @@ import com.tico.mineagent.mcp.MineAgentMcpServer;
 import com.tico.mineagent.network.MineAgentNetworking;
 import com.tico.mineagent.tool.SandboxToolEvents;
 import com.tico.mineagent.web.MineAgentWebHost;
+import com.tico.mineagent.scheduler.ServerEditScheduler;
+import com.tico.mineagent.server.ServerAgentRouter;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 
 public class MineAgent implements ModInitializer {
 	public static final String MOD_ID = "mineagent";
@@ -30,9 +33,24 @@ public class MineAgent implements ModInitializer {
 		MineAgentNetworking.registerServerReceivers();
 		MineAgentCommands.register();
 		SandboxToolEvents.register();
-		ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> AgentRuntime.instance().stop(handler.player));
+		ServerLifecycleEvents.SERVER_STARTING.register(ServerAgentRouter::initialize);
+		ServerTickEvents.END_SERVER_TICK.register(AgentRuntime.instance()::tickServer);
+		ServerEditScheduler.register();
+		ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+			AgentRuntime.instance().stop(handler.player);
+			ServerEditScheduler.cancelOwner(server, handler.player.getUUID());
+			MineAgentNetworking.cancelPendingRequests(handler.player.getUUID());
+			MineAgentWebHost.instance().disconnect(handler.player.getUUID());
+			MineAgentMcpServer.instance().disconnect(handler.player.getUUID());
+			AgentConfigStore.clear(handler.player);
+			AgentHostModes.clear(handler.player);
+			AgentLogBuffer.clear(handler.player);
+			AgentPlanStates.clear(handler.player);
+			SandboxSessions.clear(handler.player.getUUID());
+		});
 		ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
 			AgentRuntime.instance().stopAll();
+			ServerEditScheduler.stop(server);
 			MineAgentWebHost.instance().stop();
 			MineAgentMcpServer.instance().stop();
 		});
@@ -42,6 +60,7 @@ public class MineAgent implements ModInitializer {
 			AgentHostModes.clearAll();
 			AgentLogBuffer.clearAll();
 			AgentPlanStates.clearAll();
+			ServerAgentRouter.clearAll();
 			MineAgentNetworking.clearPendingRequests();
 		});
 

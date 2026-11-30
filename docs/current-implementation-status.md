@@ -1,5 +1,15 @@
 # MineAgent Current Implementation Status
 
+## Geometry modelling guidance update
+
+The workspace-root [cold-context evaluation](../../docs/prompt-evaluation-2026-10-13/README.md) contains a baseline, five guidance strategies, two cold holdouts and an independent blind review. The shared `AgentModelingGuide` prioritizes native geometry/modules and numeric palette evidence in both the built-in prompt and external MCP initialization/read-only `modeling://workflow` resource. Tool descriptions reinforce the same workflow. The latest offline full build passed **1589 regression checks**. These trials validate proposed schemas, geometry preparation, palette queries and restricted Python expansion; they do not establish live rendered quality, voxel fitting or TPS gains. The Blender control could not connect.
+
+## October 2026 audit update
+
+See the workspace-root [project audit](../../docs/project-audit-2026-10-13.md), [server pipelines](../../docs/server-agent-pipelines.md), [scheduler audit](../../docs/async-edit-scheduler-audit.md) and [network audit](../../docs/network-and-multiplayer-audit-2026-10-13.md). These supersede older limitations below about synchronous bulk submission, single-target MCP, external capture policy and force-overwrite history. The audit build passed with 1572 regression checks on Java 21.0.11; the subsequent modelling-guidance build above passed 1589. No Minecraft/Fabric/Loom/wrapper version was changed.
+
+Registered bulk jobs commit across ticks with a shared 4 ms / 2048-step yield budget. Two UUID-routed credential pipelines, OP2/3/4 capabilities, dimension-specific sandbox/clipboard/history, owner-validated PNG uploads, authenticated per-player MCP, conflicting-history skips and aggregate retention limits are implemented. World commits remain sequential on the server thread. The Web listener remains single-owner, and real-world TPS/multi-client validation remains pending.
+
 Updated: 2026-09-07
 
 This is the high-level progress ledger for the current MineAgent implementation. It is intentionally separate from `AGENTS.md`: this file records what exists now, where to find it, and what is still incomplete.
@@ -198,3 +208,19 @@ Implemented `mineagent_python_execute` and registered `mineagent_python_snapshot
 The fresh CPython worker prepares a data-only plan under code, time, memory and output limits. World reads are explicit snapshots with staged-block visibility; reads after opaque geometry edits require a new invocation. Java expands the plan through the registered sequential tool path and enforces operation/capture limits. Failures report partial execution and preserve per-operation undo; unsynchronized edits remain marked for subsequent read barriers, including after a failed wrapper.
 
 MoreScript's open-source Rust noise formulas are rewritten in Python with floating-point differences documented. Axiom-only Metaball/Splatter are explicitly warned substitutes. Palette lookup still uses the bundled catalog and Oklab, without Axiom flags or rendered material semantics. No Lua, Axiom or native noise runtime is introduced. API documentation: [mcp-python-api.md](mcp-python-api.md). Final validation: `check build --offline` passed on the fixed Java 21 stack with **305 regression checks**, including real CPython process tests for modules, geometry plans, snapshot/staged reads, color/noise helpers, morphology, instruction/memory limits, prohibited access, wrapper exclusivity and automatic capture placement. Runtime/source JARs contain all three Python resources and GPL notices, and no retired expression parser. No live Minecraft placement/capture test was performed.
+
+## Block material analysis — 2026-10-04
+
+The existing palette query now exposes `materials`, `nearest` and `dense` analysis
+modes through the same read-only agent/MCP path. Shared Java services provide eight
+colour spaces, independent per-channel material variance (shortest-arc hue), four
+native geometry classes, exact texture/tint families with cake grouping, bilingual
+fuzzy search and historical numeric IDs. Dense matching reserves every filtered
+material before bounded inverse nearest filling and returns paged colour-space
+cells, never world placements. The mod embeds its own 1,163-type analysis catalog.
+Legacy CSV queries and existing mesh/Python Oklab behaviour remain compatible.
+See [block-color-analysis.md](block-color-analysis.md) for parameters, algorithms,
+data limitations and regression coverage.
+
+Validation on 2026-10-05: `check build --offline` passed, **1,472 regression
+checks**; both JARs contain the independent analysis catalog and services.

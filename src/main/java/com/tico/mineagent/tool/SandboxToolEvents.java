@@ -11,6 +11,7 @@ import net.minecraft.world.level.Level;
 import com.tico.mineagent.network.MineAgentNetworking;
 import com.tico.mineagent.sandbox.SandboxSession;
 import com.tico.mineagent.sandbox.SandboxSessions;
+import com.tico.mineagent.permission.MineAgentPermissions;
 
 public final class SandboxToolEvents {
 	private SandboxToolEvents() {
@@ -22,10 +23,12 @@ public final class SandboxToolEvents {
 				return InteractionResult.PASS;
 			}
 
-			SandboxSession session = SandboxSessions.get(serverPlayer);
 			if (!canUseSandboxTool(serverPlayer)) {
 				return InteractionResult.PASS;
 			}
+			SandboxSession session = SandboxSessions.get(serverPlayer);
+			com.tico.mineagent.agent.AgentRuntime.instance().stop(serverPlayer);
+			MineAgentNetworking.cancelPendingRequests(serverPlayer.getUUID());
 
 			session.selectPrimary(pos.immutable());
 			SandboxSessions.sync(serverPlayer);
@@ -46,10 +49,12 @@ public final class SandboxToolEvents {
 				return InteractionResult.PASS;
 			}
 
-			SandboxSession session = SandboxSessions.get(serverPlayer);
 			if (!canUseSandboxTool(serverPlayer)) {
 				return InteractionResult.PASS;
 			}
+			SandboxSession session = SandboxSessions.get(serverPlayer);
+			com.tico.mineagent.agent.AgentRuntime.instance().stop(serverPlayer);
+			MineAgentNetworking.cancelPendingRequests(serverPlayer.getUUID());
 
 			session.selectSecondary(hitResult.getBlockPos().immutable());
 			SandboxSessions.sync(serverPlayer);
@@ -63,7 +68,7 @@ public final class SandboxToolEvents {
 	}
 
 	private static boolean canUseSandboxTool(ServerPlayer player) {
-		return player.createCommandSourceStack().hasPermission(2) && SandboxSessions.effectiveToolEnabled(player);
+		return MineAgentPermissions.canBuild(player) && SandboxSessions.effectiveToolEnabled(player);
 	}
 
 	private static String format(net.minecraft.core.BlockPos pos) {

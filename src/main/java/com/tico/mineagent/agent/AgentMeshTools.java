@@ -25,9 +25,9 @@ public final class AgentMeshTools {
         for(String name:NAMES) {
             JsonObject schema=schema(name);
             String description=switch(name) {
-                case "mineagent_shape_generate" -> "Generate a sphere, box, octahedron, cylinder, supersphere, supercylinder, capsule, tube, pyramid, icosahedron, ring or cone and fit full/non-full block states.";
-                case "mineagent_surface_generate" -> "Generate convex hulls or thick control-point surfaces: surface XZ polygon, triangle strip/fan, bilinear, Catmull-Rom or Bezier control net. Points are local offsets from explicit origin.";
-                default -> "Generate a closed inline triangle mesh or project-local OBJ/MTL/UV model. Supply model_file OR vertices/faces. coloring=true enables texture/material/face_colors matching with Oklab and shape_weight.";
+                case "mineagent_shape_generate" -> "Model a coherent analytic solid from parameters: sphere, box, octahedron, cylinder, supersphere, supercylinder, capsule, tube, pyramid, icosahedron, ring or cone. MineAgent performs voxelization and full/non-full block fitting; prefer this over per-block solid-generation loops.";
+                case "mineagent_surface_generate" -> "Model curved roofs, ribbons, skins and hulls from sparse control geometry: surface XZ polygon, convex hull, triangle strip/fan, bilinear, Catmull-Rom or Bezier control net. Points are local offsets from explicit origin; MineAgent performs surface construction and voxelization.";
+                default -> "Model a custom closed solid from an inline triangle mesh or project-local OBJ/MTL/UV asset. Supply model_file OR vertices/faces; MineAgent performs voxelization, so do not rasterize the mesh with set_block loops. coloring=true enables texture/material/face_colors matching with Oklab and shape_weight; use palette evidence for material IDs.";
             };
             description+=" refine=false (default) samples mesh occupancy at block centers with one block state; refine=true fits non-full block shapes. All writes clip to the sandbox/world, use one history record, and count as one operation requiring capture cadence. preview=true returns bounded wireframe data without placing blocks but still counts for batch policy. Default resolution 16; fitting is sample/time-budgeted. Ordinary neighbor updates may change connected/functional states; inspect the next synchronized capture.";
             out.add(new AgentTool(name,description,schema,false,(context,args)->{validateArguments(name,args);return execute(name,context,args);}));
@@ -143,18 +143,47 @@ public final class AgentMeshTools {
         BlockPos max=new BlockPos(Math.max(min.getX(),(int)Math.ceil(mesh.max().x())-1),Math.max(min.getY(),(int)Math.ceil(mesh.max().y())-1),Math.max(min.getZ(),(int)Math.ceil(mesh.max().z())-1));
         var region=EditRegionLimiter.clipBox(level,context.sandbox(),min,max,warnings,name);
         String maskName=text(a,"mask","");AgentMask mask=maskName.isBlank()?null:AgentMaskResolver.resolveNamed(context.sandbox(),context.registryAccess(),maskName);
-        Map<BlockPos,BlockState> plan=new LinkedHashMap<>();Map<String,Integer> counts=new LinkedHashMap<>();
-        if(region.hasBlocks()) {
-            var r=refine?MeshFitter.fit(mesh,region.min().getX(),region.min().getY(),region.min().getZ(),region.max().getX(),region.max().getY(),region.max().getZ(),resolution,decimal(a,"hollow_thickness",0),templates.stream().map(MeshMaterials.Template::mask).toList(),colors)
-                    :MeshFitter.voxelize(mesh,region.min().getX(),region.min().getY(),region.min().getZ(),region.max().getX(),region.max().getY(),region.max().getZ(),decimal(a,"hollow_thickness",0),colors);
-            info.addProperty("visited_cells",r.visited());info.addProperty("sample_budget_used",r.samples());
-            for(var cell:r.cells()){var t=templates.get(cell.candidate());BlockState state=palette==null?t.state():palette.color(t,cell);plan.put(new BlockPos(cell.x(),cell.y(),cell.z()),state);counts.merge(t.type(),1,Integer::sum);}
-        }
-        info.addProperty("planned_blocks",plan.size());JsonObject chosen=new JsonObject();counts.forEach(chosen::addProperty);info.add("fitted_shape_counts",chosen);
-        GeometryEditResult result=GeometryEditService.placeMesh(level,context.sandbox(),plan,mask,region.skippedOutsideSandbox(),region.skippedOutsideWorld(),warnings,name);
-        AgentToolOutput out=MineAgentToolRegistry.editOutputWithStructureImpact(context,result,name,plan.values().stream().anyMatch(BlockState::isAir));out.content().add("mesh",info);
-        out.content().add("notes",jsonStrings(List.of("Geometry adapted from MoreScript; bounded Java backend uses actual Minecraft outline-shape samples.","Clipped/skipped counts before fitting refer to bounding-box cells. Unselected mesh cells are left unchanged.",colors?"Colors use the bundled palette with Oklab distance; texture means are not multi-view rendered appearance.":"Explicit/default material palette used.","Normal Minecraft updates remain enabled. Capture after this operation before further edits.")));
-        return out;
+        // Shape/registry preparation above runs on the server; expensive occupancy and color scoring use snapshots only.
+        MeshData preparedMesh=mesh;
+        double shell=decimal(a,"hollow_thickness",0);
+        var sandbox=context.sandbox();
+        BlockPos boundaryMin=sandbox.editMin(),boundaryMax=sandbox.editMax();
+        var permission=sandbox.permissionMode();String project=sandbox.activeProjectId();
+        long routeRevision=com.tico.mineagent.server.ServerAgentRouter.revision(context.player().getUUID());
+        var planning=AgentBackgroundTasks.submit(()-> {
+            Map<BlockPos,BlockState> plan=new LinkedHashMap<>();Map<String,Integer> counts=new LinkedHashMap<>();
+            if(region.hasBlocks()) {
+                var r=refine?MeshFitter.fit(preparedMesh,region.min().getX(),region.min().getY(),region.min().getZ(),region.max().getX(),region.max().getY(),region.max().getZ(),resolution,shell,templates.stream().map(MeshMaterials.Template::mask).toList(),colors)
+                        :MeshFitter.voxelize(preparedMesh,region.min().getX(),region.min().getY(),region.min().getZ(),region.max().getX(),region.max().getY(),region.max().getZ(),shell,colors);
+                info.addProperty("visited_cells",r.visited());info.addProperty("sample_budget_used",r.samples());
+                for(var cell:r.cells()){var t=templates.get(cell.candidate());BlockState state=palette==null?t.state():palette.color(t,cell);plan.put(new BlockPos(cell.x(),cell.y(),cell.z()),state);counts.merge(t.type(),1,Integer::sum);}
+            }
+            info.addProperty("planned_blocks",plan.size());JsonObject chosen=new JsonObject();counts.forEach(chosen::addProperty);info.add("fitted_shape_counts",chosen);
+            return plan;
+        });
+        var output=new java.util.concurrent.CompletableFuture<AgentToolOutput>();
+        var active=new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CompletableFuture<?>>(planning);
+        output.whenComplete((value,error)-> {if(output.isCancelled()) active.get().cancel(true);});
+        planning.whenComplete((plan,error)-> {
+            if(error!=null){output.completeExceptionally(error);return;}
+            com.tico.mineagent.util.ServerTasks.dispatch(level.getServer(),output,output::isCancelled,()-> {
+                com.tico.mineagent.permission.MineAgentPermissions.requireBuild(context.player());
+                if(level.getServer().getPlayerList().getPlayer(context.player().getUUID())!=context.player() || context.player().level()!=level
+                        || sandbox.permissionMode()!=permission || !sandbox.editMin().equals(boundaryMin) || !sandbox.editMax().equals(boundaryMax)
+                        || !sandbox.activeProjectId().equals(project) || com.tico.mineagent.server.ServerAgentRouter.revision(context.player().getUUID())!=routeRevision)
+                    throw new IllegalStateException("Geometry plan cancelled because its player, sandbox, project or server route changed.");
+                var edits=GeometryEditService.placeMeshAsync(context.player(),level,sandbox,plan,mask,region.skippedOutsideSandbox(),region.skippedOutsideWorld(),warnings,name);
+                var mapped=AgentToolOutput.deferred(edits,result-> {
+                    AgentToolOutput out=MineAgentToolRegistry.editOutputWithStructureImpact(context,result,name,plan.values().stream().anyMatch(BlockState::isAir));out.content().add("mesh",info);
+                    out.content().add("notes",jsonStrings(List.of("Geometry adapted from MoreScript; CPU occupancy/color planning runs in a bounded worker pool, with server-thread shape snapshots and tick-budgeted block placement.","Clipped/skipped counts before fitting refer to bounding-box cells. Unselected mesh cells are left unchanged.",colors?"Colors use the bundled palette with Oklab distance; texture means are not multi-view rendered appearance.":"Explicit/default material palette used.","Normal Minecraft updates remain enabled. Capture after this operation before further edits.")));
+                    return out;
+                }).completion();
+                active.set(mapped);
+                if(output.isCancelled()) mapped.cancel(false);
+                mapped.whenComplete((value,failure)-> {if(failure!=null)output.completeExceptionally(failure);else output.complete(value);});
+            });
+        });
+        return AgentToolOutput.deferred(output);
     }
     private static MeshData source(String name,AgentToolContext context,JsonObject a,List<String> warnings) throws Exception {
         if(name.equals("mineagent_shape_generate")) {

@@ -13,6 +13,8 @@ import com.tico.mineagent.client.mixin.CameraAccessor;
 public final class ClientGpuCaptureContext {
 	private static RenderTarget renderTarget;
 	private static CameraSpec cameraSpec;
+    private static Runnable terrainRestore;
+    private static com.google.gson.JsonObject terrainMetadata = new com.google.gson.JsonObject();
     private static java.util.function.Consumer<Matrix4f> depthHook;
     private static Matrix4f sceneProjection;
     public static void depthHook(java.util.function.Consumer<Matrix4f> hook) {depthHook=hook;sceneProjection=null;}
@@ -31,17 +33,45 @@ public final class ClientGpuCaptureContext {
 	public static void begin(RenderTarget target, CameraSpec spec) {
 		renderTarget = target;
 		cameraSpec = spec;
+        terrainRestore = null;
+        terrainMetadata = new com.google.gson.JsonObject();
 	}
 
 	public static void end() {
-		renderTarget = null;
-		cameraSpec = null;
-        depthHook=null;sceneProjection=null;
+        try {
+            if (terrainRestore != null) terrainRestore.run();
+        } finally {
+            terrainRestore = null;
+            renderTarget = null;
+            cameraSpec = null;
+            depthHook=null;sceneProjection=null;
+        }
 	}
+
+    public static void restoreTerrainOnEnd(Runnable restore) {
+        if (!active() || terrainRestore != null) throw new IllegalStateException("Capture terrain scope is not available.");
+        terrainRestore = restore;
+    }
+
+    public static void terrainReady(int sections, int rebuilt) {
+        terrainMetadata.addProperty("collection", "loaded_render_area_frustum");
+        terrainMetadata.addProperty("nonempty_sections", sections);
+        terrainMetadata.addProperty("synchronous_rebuilds", rebuilt);
+        terrainMetadata.addProperty("rebuild_limit", CaptureTerrainBudget.MAX_REBUILDS);
+        terrainMetadata.addProperty("readiness_budget_millis", CaptureTerrainBudget.READINESS_MILLIS);
+    }
+
+    public static com.google.gson.JsonObject terrainMetadata() {
+        return terrainMetadata.deepCopy();
+    }
 
 	public static boolean active() {
 		return renderTarget != null && cameraSpec != null;
 	}
+
+    public static boolean isOrthographic() {
+        return active() && cameraSpec.projection() == ProjectionMode.ORTHOGRAPHIC;
+    }
 
 	public static RenderTarget renderTarget() {
 		return renderTarget;

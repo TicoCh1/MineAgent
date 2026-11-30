@@ -35,6 +35,8 @@ import com.tico.mineagent.geometry.GeometryParameterParser.ParsedInt;
 import com.tico.mineagent.network.MineAgentNetworking;
 import com.tico.mineagent.sandbox.SandboxSession;
 import com.tico.mineagent.sandbox.SandboxSessions;
+import com.tico.mineagent.permission.MineAgentPermissions;
+import com.tico.mineagent.scheduler.ServerEditScheduler;
 
 public final class MineAgentGeometryCommands {
 	private static final SimpleCommandExceptionType INCOMPLETE_SANDBOX = new SimpleCommandExceptionType(
@@ -62,6 +64,7 @@ public final class MineAgentGeometryCommands {
 
 	public static LiteralArgumentBuilder<CommandSourceStack> geometry(CommandBuildContext registryAccess) {
 		return Commands.literal("gen")
+				.requires(MineAgentPermissions::canWrite)
 				.then(box(registryAccess))
 				.then(ellipsoid("sphere", registryAccess))
 				.then(ellipsoid("ellipsoid", registryAccess))
@@ -224,6 +227,9 @@ public final class MineAgentGeometryCommands {
 	}
 
 	private static SandboxSession requireCompleteSandbox(ServerPlayer player) throws CommandSyntaxException {
+		if (ServerEditScheduler.isBusy(player.level().getServer(), player.getUUID())) {
+			throw new SimpleCommandExceptionType(Component.literal("MineAgent geometry cannot start while your queued/running edit is active. Wait for it to finish or stop it.")).create();
+		}
 		SandboxSession session = SandboxSessions.get(player);
 		if (!session.canEdit()) {
 			throw INCOMPLETE_SANDBOX.create();

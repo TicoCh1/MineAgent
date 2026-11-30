@@ -23,7 +23,9 @@ public record AgentToolResult(String callId, String toolName, boolean ok, JsonOb
 
 	public static AgentToolResult error(AgentToolCall call, String message) {
 		JsonObject content = new JsonObject();
-		content.addProperty("error", message);
+		// Async timeouts can have no message; Gson omits null fields, hiding the failure detail.
+		content.addProperty("error", message == null || message.isBlank()
+				? "Tool failed without a diagnostic message: " + call.name() : message);
 		return new AgentToolResult(call.id(), call.name(), false, content, List.of());
 	}
 

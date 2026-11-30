@@ -1,6 +1,8 @@
 # MineAgent MCP Tool Inventory
 
-Updated 2026-09-07. There are **41 shared MCP tools plus one built-in host-only tool (`mineagent_update_plan`), 42 total**. This document lists tools exposed through `MineAgentToolRegistry`; provider web search and resources are not included in that count.
+Updated 2026-10-13. There are **41 shared MCP tools plus one built-in host-only tool (`mineagent_update_plan`), 42 total**. This document lists tools exposed through `MineAgentToolRegistry`; provider web search and resources are not included in that count.
+
+The read-only `modeling://workflow` resource exposes the shared native-geometry/material guide. MCP initialization instructions reference it; shape/surface/mesh, palette, Python and isolated-block descriptions reinforce the same priorities. It does not add a tool or persistent Blender object API. See the workspace-root [cold-context trials](../../docs/prompt-evaluation-2026-10-13/README.md).
 
 Source of truth:
 
@@ -61,7 +63,7 @@ These tools are read-only and respect Minecraft world bounds. They can inspect o
 | `mineagent_orthographic_capture` | Implemented | One explicit parallel/axonometric camera; optional aligned GPU depth. |
 | `mineagent_depth_capture` | Implemented; in-world validation pending | Parallel color + GPU depth PNG, metric PFM and calibration JSON. |
 | `mineagent_section_capture` | Implemented; in-world validation pending | Independent parallel camera and arbitrary cutting plane over a bounded private model mesh, with optional caps and depth. |
-| `mineagent_block_palette_query` | Implemented | Query the bundled block color/geometry palette by color, block id, column, or text, returning grouped block-series packages instead of raw individual rows. |
+| `mineagent_block_palette_query` | Implemented | Legacy CSV queries plus bilingual material search, four geometry classes, eight colour spaces, independent channel variance and paged inverse dense matching. See [block-color-analysis.md](block-color-analysis.md). |
 
 Allowed raycast settings:
 

@@ -49,6 +49,9 @@ import com.tico.mineagent.sandbox.SandboxExpansionRequiredException;
 import com.tico.mineagent.sandbox.SandboxPermissionMode;
 import com.tico.mineagent.sandbox.SandboxSession;
 import com.tico.mineagent.sandbox.SandboxSessions;
+import com.tico.mineagent.permission.MineAgentPermissions;
+import com.tico.mineagent.server.AgentPipeline;
+import com.tico.mineagent.server.ServerAgentRouter;
 
 public final class AgentRuntime {
 	private static final AgentRuntime INSTANCE = new AgentRuntime();
@@ -59,8 +62,12 @@ public final class AgentRuntime {
 	private static final int CLIENT_WORLD_SETTLE_TICKS_AFTER_EDIT = 6;
 	private static final int MAX_BLOCKING_PREVIEW_POSITIONS = 64;
 	private static final Gson PRETTY_GSON = new GsonBuilder().setPrettyPrinting().create();
-	private final ExecutorService executor = Executors.newCachedThreadPool(new AgentThreadFactory());
+	private final java.util.concurrent.ThreadPoolExecutor executor = new java.util.concurrent.ThreadPoolExecutor(8, 8, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+			new java.util.concurrent.ArrayBlockingQueue<>(16), new AgentThreadFactory());
+	private final ExecutorService comparisonExecutor = Executors.newFixedThreadPool(2, new AgentThreadFactory());
 	private final ThreadLocal<RunningAgent> executingAgent = new ThreadLocal<>();
+	private final ThreadLocal<ExternalRequest> executingExternal = new ThreadLocal<>();
+	private final java.util.Set<ExternalRequest> externalRequests = ConcurrentHashMap.newKeySet();
 	private final ConcurrentMap<UUID, RunningAgent> runningAgents = new ConcurrentHashMap<>();
 	private final ConcurrentMap<UUID, Boolean> externalWorldMayNeedSettlement = new ConcurrentHashMap<>();
 	private final ConcurrentMap<UUID, Boolean> virtualCameraContextAvailable = new ConcurrentHashMap<>();
@@ -114,6 +121,7 @@ public final class AgentRuntime {
 	}
 
 	public boolean resolveSandboxExpansion(ServerPlayer player, boolean approve) {
+		MineAgentPermissions.requireBuild(player);
 		PendingSandboxExpansion pending = pendingSandboxExpansions.remove(player.getUUID());
 		if (pending == null) {
 			return false;
@@ -135,11 +143,13 @@ public final class AgentRuntime {
 	}
 
 	public boolean approveContinuation(ServerPlayer player) {
+		MineAgentPermissions.requireBuild(player);
 		RunningAgent running = runningAgents.get(player.getUUID());
 		return running != null && running.approveContinuation();
 	}
 
 	public void stopAll() {
+		for (ExternalRequest request : externalRequests) request.cancel();
 		for (RunningAgent running : runningAgents.values()) {
 			running.cancel();
 		}
@@ -153,6 +163,10 @@ public final class AgentRuntime {
 	}
 
 	public void stop(ServerPlayer player) {
+		MinecraftServer server = player.level().getServer();
+		if (server.isSameThread()) com.tico.mineagent.scheduler.ServerEditScheduler.cancelOwner(server, player.getUUID());
+		else server.execute(() -> com.tico.mineagent.scheduler.ServerEditScheduler.cancelOwner(server, player.getUUID()));
+		for (ExternalRequest request : externalRequests) if (request.playerId.equals(player.getUUID())) request.cancel();
 		RunningAgent running = runningAgents.remove(player.getUUID());
 		if (running != null) {
 			running.cancel();
@@ -165,14 +179,45 @@ public final class AgentRuntime {
 		}
 		externalWorldMayNeedSettlement.remove(player.getUUID());
 		virtualCameraContextAvailable.remove(player.getUUID());
+		MineAgentNetworking.cancelPendingRequests(player.getUUID());
 	}
 
-	public StartResult start(ServerPlayer player, AgentProviderType requestedProvider, String prompt, CommandBuildContext registryAccess, boolean continueProject) {
+	/** Server tick also revokes parked runs, including approval waits without further tool calls. */
+	public void tickServer(MinecraftServer server) {
+		for (ExternalRequest request : externalRequests) {
+			if (request.server != server) continue;
+			try { requireExternalRequest(request); }
+			catch (IllegalStateException exception) { request.cancel(); }
+		}
+		for (RunningAgent running : runningAgents.values()) {
+			try { requireCurrentRun(server, running); }
+			catch (IllegalStateException exception) {
+				ServerPlayer player = server.getPlayerList().getPlayer(running.playerId);
+				if (player != null) {
+					stop(player);
+					MineAgentNetworking.sendAgentLog(player, "error", exception.getMessage());
+					MineAgentNetworking.sendAgentState(player);
+				} else if (runningAgents.remove(running.playerId, running)) running.cancel();
+			}
+		}
+	}
+
+	public synchronized StartResult start(ServerPlayer player, AgentProviderType requestedProvider, String prompt, CommandBuildContext registryAccess, boolean continueProject) {
+		try { MineAgentPermissions.requireBuild(player); }
+		catch (IllegalStateException exception) { return StartResult.failed(exception.getMessage()); }
+		if (prompt == null || prompt.isBlank() || prompt.length() > 32_000) {
+			return StartResult.failed("MineAgent prompt requires 1-32000 characters.");
+		}
+		if (!MineAgentNetworking.supportsAgentClient(player)) {
+			return StartResult.failed("Install a compatible MineAgent client: agent editing requires capture upload and world/render sync channels.");
+		}
 		if (AgentHostModes.get(player) == AgentHostMode.EXTERNAL) {
 			return StartResult.failed("MineAgent host mode is external. Use the MCP endpoint from //mineagent agent mcp status, or switch back with //mineagent agent host internal.");
 		}
 
-		Optional<AgentCredentials> credentials = AgentConfigStore.resolve(player, requestedProvider);
+		Optional<AgentCredentials> credentials;
+		try { credentials = AgentConfigStore.resolve(player, requestedProvider); }
+		catch (RuntimeException exception) { return StartResult.failed(exception.getMessage()); }
 		if (credentials.isEmpty()) {
 			return StartResult.missingConfig();
 		}
@@ -189,7 +234,14 @@ public final class AgentRuntime {
 
 		MinecraftServer server = ((ServerLevel) player.level()).getServer();
 		AgentCredentials resolved = credentials.get();
-		RunningAgent running = new RunningAgent(playerId, resolved.provider(), resolved.model());
+		String profile = ServerAgentRouter.pipeline(player) == AgentPipeline.SERVER_MANAGED ? ServerAgentRouter.route(playerId).profile() : "";
+		if (runningAgents.size() >= ServerAgentRouter.maxConcurrentAgents()) {
+			return StartResult.failed("MineAgent server concurrent-agent budget is full; retry when another run finishes.");
+		}
+		if (!profile.isBlank() && runningAgents.values().stream().filter(run -> profile.equals(run.profile)).count() >= ServerAgentRouter.maxAgentsPerProfile()) {
+			return StartResult.failed("MineAgent provider profile concurrent-agent budget is full; retry when another run finishes.");
+		}
+		RunningAgent running = new RunningAgent(playerId, resolved.provider(), resolved.model(), profile, ServerAgentRouter.revision(playerId), player.level().dimension().location().toString());
 		RunningAgent existing = runningAgents.putIfAbsent(playerId, running);
 		if (existing != null) {
 			return StartResult.failed("MineAgent agent is already running for you. Use //mineagent agent stop first.");
@@ -208,9 +260,16 @@ public final class AgentRuntime {
 		AgentPlanStates.clear(player);
 		virtualCameraContextAvailable.remove(playerId);
 		running.runLog = runLog;
-		Future<?> task = executor.submit(() -> runLoop(server, playerId, resolved, prompt, registryAccess, running, runLog, continueProject));
-		running.attachTask(task);
-		return StartResult.started(resolved.safeSummary());
+		try {
+			executor.purge();
+			Future<?> task = executor.submit(() -> runLoop(server, playerId, resolved, prompt, registryAccess, running, runLog, continueProject));
+			running.attachTask(task);
+		} catch (java.util.concurrent.RejectedExecutionException exception) {
+			runningAgents.remove(playerId, running);
+			runLog.finish("rejected", "Agent worker queue is full."); runLog.close();
+			return StartResult.failed("MineAgent workers are busy cancelling earlier requests; retry after they finish.");
+		}
+		return StartResult.started(resolved.safeSummary() + " (" + ServerAgentRouter.summary(player) + ")");
 	}
 
 	private void runLoop(MinecraftServer server, UUID playerId, AgentCredentials credentials, String prompt, CommandBuildContext registryAccess, RunningAgent running, AgentRunLogger runLog, boolean continueProject) {
@@ -234,6 +293,7 @@ public final class AgentRuntime {
 			runLog.event("tool_registry", toolRegistryData(modelTools));
 
 			for (int step = 1; !running.cancelled(); step++) {
+				ensureRunAuthorized(server, running);
 
 				runLog.event("step_start", stepData(step, pendingResults.size()));
 				send(server, playerId, "ui", "MineAgent thinking, step " + step + ".");
@@ -253,6 +313,7 @@ public final class AgentRuntime {
 				if (running.cancelled()) {
 					break;
 				}
+				ensureRunAuthorized(server, running);
 				persistConversationState(server, playerId, conversation, runLog);
 				runLog.event("model_turn", modelTurnData(step, turn));
 				if (!turn.text().isBlank()) {
@@ -311,7 +372,8 @@ public final class AgentRuntime {
 
 	private boolean executionCancelled() {
 		RunningAgent running = executingAgent.get();
-		return Thread.currentThread().isInterrupted() || (running != null && running.cancelled());
+		ExternalRequest external = executingExternal.get();
+		return Thread.currentThread().isInterrupted() || (running != null && running.cancelled()) || (external != null && external.cancelled());
 	}
 
 	private void dispatchServerTask(MinecraftServer server, CompletableFuture<?> result, Runnable action) {
@@ -320,7 +382,55 @@ public final class AgentRuntime {
 			result.cancel(false);
 			return;
 		}
-		ServerTasks.dispatch(server, result, () -> running != null && running.cancelled(), action);
+		dispatchServerTask(server, result, running, action);
+	}
+
+	private void dispatchServerTask(MinecraftServer server, CompletableFuture<?> result, RunningAgent running, Runnable action) {
+		dispatchServerTask(server, result, running, executingExternal.get(), action);
+	}
+
+	private void dispatchServerTask(MinecraftServer server, CompletableFuture<?> result, RunningAgent running, ExternalRequest external, Runnable action) {
+		if (running != null) running.track(result);
+		if (external != null) external.track(result);
+		ServerTasks.dispatch(server, result, () -> (running != null && running.cancelled()) || (external != null && external.cancelled()), () -> {
+			if (running != null) requireCurrentRun(server, running);
+			if (external != null) requireExternalRequest(external);
+			action.run();
+		});
+	}
+
+	private static void requireExternalRequest(ExternalRequest request) {
+		if (request.cancelled()) throw new IllegalStateException("MineAgent external MCP session was revoked.");
+		ServerPlayer player = request.server.getPlayerList().getPlayer(request.playerId);
+		if (player == null) throw new IllegalStateException("MineAgent external MCP owner is offline.");
+		String dimension = player.level().dimension().location().toString();
+		if (request.dimension == null) request.dimension = dimension;
+		else if (!request.dimension.equals(dimension)) throw new IllegalStateException("MineAgent external request stopped because its player changed dimension. Reconnect MCP in the new dimension.");
+		MineAgentPermissions.requireBuild(player);
+		MineAgentPermissions.requireHost(player);
+		if (AgentHostModes.get(player) != AgentHostMode.EXTERNAL) throw new IllegalStateException("MineAgent external host mode is no longer active.");
+		if (ServerAgentRouter.revision(request.playerId) != request.routeRevision) throw new IllegalStateException("MineAgent server route or policy changed; retry with the current configuration.");
+		if (!MineAgentNetworking.supportsAgentClient(player)) throw new IllegalStateException("MineAgent external editing requires compatible capture upload and world/render sync channels.");
+	}
+
+	private void requireCurrentRun(MinecraftServer server, RunningAgent running) {
+		ServerPlayer player = server.getPlayerList().getPlayer(running.playerId);
+		if (player == null || runningAgents.get(running.playerId) != running || running.cancelled()) {
+			throw new IllegalStateException("MineAgent run owner is offline or this run was replaced.");
+		}
+		if (!running.dimension.equals(player.level().dimension().location().toString())) {
+			throw new IllegalStateException("MineAgent run stopped because its player changed dimension. Select a sandbox and start a new run in the new dimension.");
+		}
+		MineAgentPermissions.requireBuild(player);
+		if (ServerAgentRouter.revision(running.playerId) != running.routeRevision) {
+			throw new IllegalStateException("MineAgent server route or policy changed. Start a new run with the current configuration.");
+		}
+	}
+
+	private void ensureRunAuthorized(MinecraftServer server, RunningAgent running) throws Exception {
+		CompletableFuture<Boolean> permission = new CompletableFuture<>();
+		dispatchServerTask(server, permission, running, () -> permission.complete(true));
+		ServerTasks.await(permission, 5);
 	}
 
 	private boolean waitForContinuation(MinecraftServer server, UUID playerId, RunningAgent running, int completedSteps) {
@@ -477,6 +587,7 @@ public final class AgentRuntime {
 			sendDetail(server, playerId, "tool", "Calling tool: " + call.name(), pretty(call.arguments()));
 
 			AgentToolResult result;
+			boolean invoked = false;
 			if (executionCancelled()) {
 				result = AgentToolResult.error(call, "Skipped because this MineAgent run was stopped.");
 			} else if (!validation.ok() && (!validation.allowQueries() || !isQueryTool(toolsByName, call))) {
@@ -490,15 +601,18 @@ public final class AgentRuntime {
 				if (!sync.ok()) {
 					result = AgentToolResult.error(call, "Skipped observation because the client did not confirm that prior block edits were received/render-settled: " + sync.message());
 				} else {
+					invoked = true;
 					result = executeToolCall(server, playerId, registryAccess, toolsByName, call);
 				}
 			} else {
+				invoked = true;
 				result = executeToolCall(server, playerId, registryAccess, toolsByName, call);
 			}
 
 			if (runLog != null) runLog.event("tool_result", toolResultData(result));
 			rememberVirtualCameraContext(playerId, result);
-			if (result.ok() && isWorldChangingTool(call.name())) {
+			// A failed/cancelled tick edit can retain an undoable partial write.
+			if (invoked && isWorldChangingTool(call.name())) {
 				clientWorldMayNeedSettlement = true;
 			}
 			if (!result.ok() && failedNonQueryTool == null && !isQueryTool(toolsByName, call)) {
@@ -520,6 +634,29 @@ public final class AgentRuntime {
 	}
 
 	public AgentToolResult executeExternalMcpToolCall(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess, Map<String, AgentTool> toolsByName, String toolName, JsonObject arguments) {
+		return executeExternalMcpToolCall(server, playerId, registryAccess, toolsByName, toolName, arguments, () -> false);
+	}
+
+	public AgentToolResult executeExternalMcpToolCall(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess, Map<String, AgentTool> toolsByName, String toolName, JsonObject arguments, java.util.function.BooleanSupplier cancelled) {
+		return executeExternalMcpToolCall(server, playerId, registryAccess, toolsByName, toolName, arguments, cancelled, null);
+	}
+
+	public AgentToolResult executeExternalMcpToolCall(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess, Map<String, AgentTool> toolsByName, String toolName, JsonObject arguments, java.util.function.BooleanSupplier cancelled, String requiredDimension) {
+		ExternalRequest request = new ExternalRequest(server, playerId, cancelled, ServerAgentRouter.revision(playerId));
+		request.dimension = requiredDimension;
+		executingExternal.set(request);
+		externalRequests.add(request);
+		try {
+			CompletableFuture<Boolean> permission = new CompletableFuture<>();
+			dispatchServerTask(server, permission, () -> permission.complete(true));
+			ServerTasks.await(permission, 5);
+			return executeAuthorizedExternalMcpToolCall(server, playerId, registryAccess, toolsByName, toolName, arguments);
+		} catch (Exception exception) {
+			return AgentToolResult.error(new AgentToolCall("mcp-" + UUID.randomUUID(), toolName, new JsonObject()), unwrapMessage(exception));
+		} finally { executingExternal.remove(); externalRequests.remove(request); }
+	}
+
+	private AgentToolResult executeAuthorizedExternalMcpToolCall(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess, Map<String, AgentTool> toolsByName, String toolName, JsonObject arguments) {
 		JsonObject safeArguments = arguments == null ? new JsonObject() : arguments.deepCopy();
 		AgentToolCall call = new AgentToolCall("mcp-" + UUID.randomUUID(), toolName, safeArguments);
 		if (!toolsByName.containsKey(call.name())) {
@@ -544,7 +681,7 @@ public final class AgentRuntime {
 			result = executeToolCall(server, playerId, registryAccess, toolsByName, call);
 		}
 
-		if (result.ok() && isWorldChangingTool(call.name())) {
+		if (isWorldChangingTool(call.name())) {
 			externalWorldMayNeedSettlement.put(playerId, Boolean.TRUE);
 		}
 		rememberVirtualCameraContext(playerId, result);
@@ -722,6 +859,8 @@ public final class AgentRuntime {
 		}
 
 		CompletableFuture<AgentToolResult> future = new CompletableFuture<>();
+		RunningAgent owner = executingAgent.get();
+		ExternalRequest external = executingExternal.get();
 		dispatchServerTask(server, future, () -> {
 			try {
 				ServerPlayer player = server.getPlayerList().getPlayer(playerId);
@@ -736,11 +875,20 @@ public final class AgentRuntime {
 				try (SandboxExpansionGuards.Scope ignored = SandboxExpansionGuards.install(AgentRuntime::handleSandboxExpansionPolicy)) {
 					output = tool.handler().execute(context, call.arguments());
 				}
-				if (output.ok()) {
-					addEditBoundsFromOutput(player, call.name(), output);
-				}
-				SandboxSessions.sync(player);
-				future.complete(AgentToolResult.fromOutput(call, output));
+				if (output.completion() != null) {
+					CompletableFuture<AgentToolOutput> completion = output.completion();
+					if (owner != null) owner.track(completion);
+					if (external != null) external.track(completion);
+					future.whenComplete((ignored, error) -> { if (future.isCancelled()) completion.cancel(true); });
+					completion.whenComplete((completed, error) -> dispatchServerTask(server, future, owner, external, () -> {
+						if (error != null) { future.completeExceptionally(error); return; }
+						if (completed == null || completed.completion() != null) {
+							future.completeExceptionally(new IllegalStateException("Invalid deferred MineAgent tool result.")); return;
+						}
+						MineAgentPermissions.requireBuild(player);
+						finishToolCall(player, call, completed, future);
+					}));
+				} else finishToolCall(player, call, output, future);
 			} catch (SandboxExpansionRequiredException exception) {
 				future.completeExceptionally(exception);
 			} catch (Exception exception) {
@@ -769,8 +917,22 @@ public final class AgentRuntime {
 		}
 	}
 
+	private static void finishToolCall(ServerPlayer player, AgentToolCall call, AgentToolOutput output, CompletableFuture<AgentToolResult> future) {
+		if (output.ok()) addEditBoundsFromOutput(player, call.name(), output);
+		SandboxSessions.sync(player);
+		future.complete(AgentToolResult.fromOutput(call, output));
+	}
+
     private AgentToolResult executePythonTool(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess, Map<String,AgentTool> toolsByName, AgentToolCall call) {
         try {
+            CompletableFuture<Boolean> permission = new CompletableFuture<>();
+            dispatchServerTask(server, permission, () -> {
+                ServerPlayer player = server.getPlayerList().getPlayer(playerId);
+                if (player == null || !MineAgentPermissions.canUseHostTools(player)) {
+                    permission.completeExceptionally(new IllegalStateException("MineAgent Python requires operator permission level 3 and administrator-enabled host tools on dedicated servers."));
+                } else permission.complete(true);
+            });
+            ServerTasks.await(permission, 5);
             PythonTools.validateRequest(call.arguments());
             JsonObject read=call.arguments().has("read_bounds")?call.arguments().getAsJsonObject("read_bounds"):new JsonObject();
             AgentToolResult snapshot=executeToolCall(server,playerId,registryAccess,toolsByName,new AgentToolCall(call.id()+"-snapshot",PythonTools.SNAPSHOT,read));
@@ -832,7 +994,7 @@ public final class AgentRuntime {
 			return AgentToolResult.error(call, cause.getMessage());
 		}
 
-		Future<AgentToolOutput> compareFuture = executor.submit(
+		Future<AgentToolOutput> compareFuture = comparisonExecutor.submit(
 				() -> MineAgentToolRegistry.finishStructureCompareBboxes(snapshot));
 		try {
 			return AgentToolResult.fromOutput(call, ServerTasks.await(compareFuture, 120));
@@ -1393,7 +1555,7 @@ public final class AgentRuntime {
 		List<AgentImageAttachment> images = new ArrayList<>();
 		for (int i = 0; i < paths.size(); i++) {
 			Path path = Path.of(paths.get(i)).toAbsolutePath().normalize();
-			if (!Files.isRegularFile(path)) {
+			if (!Files.isRegularFile(path) || !com.tico.mineagent.network.CaptureResultSecurity.isTrustedImage(path)) {
 				continue;
 			}
 			String label = i < labelParts.size() ? labelParts.get(i) : "image_" + (i + 1);
@@ -1619,6 +1781,10 @@ public final class AgentRuntime {
 		private final UUID playerId;
 		private final AgentProviderType provider;
 		private final String model;
+		private final String profile;
+		private final long routeRevision;
+		private final String dimension;
+		private final java.util.Set<CompletableFuture<?>> pending = ConcurrentHashMap.newKeySet();
 		private final AtomicBoolean cancelled = new AtomicBoolean();
 		private final AtomicBoolean finished = new AtomicBoolean();
 		private final AtomicBoolean awaitingApproval = new AtomicBoolean();
@@ -1627,10 +1793,19 @@ public final class AgentRuntime {
 		private volatile Future<?> task;
 		private volatile AgentRunLogger runLog;
 
-		private RunningAgent(UUID playerId, AgentProviderType provider, String model) {
+		private RunningAgent(UUID playerId, AgentProviderType provider, String model, String profile, long routeRevision, String dimension) {
 			this.playerId = playerId;
 			this.provider = provider;
 			this.model = model;
+			this.profile = profile;
+			this.routeRevision = routeRevision;
+			this.dimension = dimension;
+		}
+
+		private void track(CompletableFuture<?> future) {
+			pending.add(future);
+			future.whenComplete((value, error) -> pending.remove(future));
+			if (cancelled()) future.cancel(true);
 		}
 
 		private AgentProviderType provider() {
@@ -1691,6 +1866,7 @@ public final class AgentRuntime {
 
 		private void cancel() {
 			cancelled.set(true);
+			for (CompletableFuture<?> future : pending) future.cancel(true);
 			if (runLog != null) {
 				runLog.finish("stopped", "Agent cancellation requested.");
 				runLog.close();
@@ -1710,14 +1886,33 @@ public final class AgentRuntime {
 	}
 
 	private static final class AgentThreadFactory implements ThreadFactory {
-		private int nextId = 1;
+		private final AtomicInteger nextId = new AtomicInteger();
 
 		@Override
 		public Thread newThread(Runnable runnable) {
-			Thread thread = new Thread(runnable, "MineAgent-Agent-" + nextId++);
+			Thread thread = new Thread(runnable, "MineAgent-Agent-" + nextId.incrementAndGet());
 			thread.setDaemon(true);
 			return thread;
 		}
+	}
+
+	private static final class ExternalRequest {
+		private final MinecraftServer server;
+		private final UUID playerId;
+		private final java.util.function.BooleanSupplier revoked;
+		private final long routeRevision;
+		private volatile String dimension;
+		private final AtomicBoolean cancelled = new AtomicBoolean();
+		private final java.util.Set<CompletableFuture<?>> pending = ConcurrentHashMap.newKeySet();
+		private ExternalRequest(MinecraftServer server, UUID playerId, java.util.function.BooleanSupplier revoked, long routeRevision) {
+			this.server = server; this.playerId = playerId; this.revoked = revoked; this.routeRevision = routeRevision;
+		}
+		private boolean cancelled() { return cancelled.get() || revoked.getAsBoolean(); }
+		private void track(CompletableFuture<?> future) {
+			pending.add(future); future.whenComplete((value, error) -> pending.remove(future));
+			if (cancelled()) future.cancel(true);
+		}
+		private void cancel() { cancelled.set(true); for (CompletableFuture<?> future : pending) future.cancel(true); }
 	}
 
 	private record BatchValidation(boolean ok, boolean allowQueries, String message) {

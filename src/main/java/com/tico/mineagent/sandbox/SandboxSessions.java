@@ -11,7 +11,7 @@ import net.minecraft.world.level.GameType;
 import com.tico.mineagent.project.MineAgentProjectStore;
 
 public final class SandboxSessions {
-	private static final Map<UUID, SandboxSession> SESSIONS = new ConcurrentHashMap<>();
+	private static final Map<SessionKey, SandboxSession> SESSIONS = new ConcurrentHashMap<>();
 
 	private SandboxSessions() {
 	}
@@ -20,8 +20,11 @@ public final class SandboxSessions {
 		SESSIONS.clear();
 	}
 
+	public static void clear(UUID playerId) { SESSIONS.keySet().removeIf(key -> key.playerId().equals(playerId)); }
+
 	public static SandboxSession get(ServerPlayer player) {
-		return SESSIONS.computeIfAbsent(player.getUUID(), ignored -> {
+		SessionKey key = new SessionKey(player.getUUID(), player.level().dimension().location().toString());
+		return SESSIONS.computeIfAbsent(key, ignored -> {
 			SandboxSession session = new SandboxSession();
 			try {
 				session.setActiveProjectId(MineAgentProjectStore.readActiveProjectId(player));
@@ -47,4 +50,6 @@ public final class SandboxSessions {
 	private static boolean isCreativeMode(ServerPlayer player) {
 		return player.gameMode.getGameModeForPlayer() == GameType.CREATIVE;
 	}
+
+	private record SessionKey(UUID playerId, String dimension) { }
 }

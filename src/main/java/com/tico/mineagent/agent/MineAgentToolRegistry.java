@@ -40,6 +40,7 @@ import com.tico.mineagent.mask.AgentMask;
 import com.tico.mineagent.mask.AgentMaskDefinition;
 import com.tico.mineagent.mask.AgentMaskResolver;
 import com.tico.mineagent.palette.BlockPaletteIndex;
+import com.tico.mineagent.palette.MaterialPalette;
 import com.tico.mineagent.project.MineAgentProjectStore;
 import com.tico.mineagent.sandbox.SandboxSession;
 import com.tico.mineagent.structure.BlockVolumeSimilarity;
@@ -88,7 +89,14 @@ public final class MineAgentToolRegistry {
 	private final List<AgentTool> tools;
 
 	private MineAgentToolRegistry(List<AgentTool> tools) {
-		this.tools = tools;
+		this.tools = tools.stream().map(tool -> new AgentTool(tool.name(), tool.description(), tool.inputSchema(), tool.readOnly(), (context, arguments) -> {
+			if (context == null || context.player() == null) throw new IllegalStateException("MineAgent tools require an authenticated server player context.");
+			com.tico.mineagent.permission.MineAgentPermissions.requireBuild(context.player());
+			if ("mineagent_mesh_fit".equals(tool.name()) && arguments.has("model_file")
+					&& !com.tico.mineagent.permission.MineAgentPermissions.canUseHostTools(context.player()))
+				throw new IllegalStateException("Project-local model import requires host-tool permission (operator level 3; dedicated servers must enable host_tools_enabled).");
+			return tool.handler().execute(context, arguments);
+		})).toList();
 	}
 
 	public static MineAgentToolRegistry create(CommandBuildContext registryAccess) {
@@ -101,14 +109,25 @@ public final class MineAgentToolRegistry {
 				MineAgentToolRegistry::getSandbox));
 		tools.add(tool(
 				"mineagent_block_palette_query",
-				"Look up Minecraft block series packages by visual color, block id, geometry/model columns, or full text in MineAgent's block palette table. Results are grouped into series such as oak planks, oak log, smooth sandstone, or deepslate tile so one material family occupies one result slot. For color search, block-entity style blocks are ignored, and packages are ranked by color plus construction usefulness: full cubes with same faces, full cubes with different faces, slabs/stairs, self-supporting irregulars, then dependent irregulars. Default results only include block ids, shape_description, geometry_details, average color, face_color_summary, and different_faces. Use extra_columns only when a specific field is needed; available extras are model_category, shape_family, support_class, average_alpha_coverage, tint_policy, material_tags, model_count, blockstate_model_ref_count, rotated_by_blockstate, model_sources, parent_models, texture_sources, confidence, and notes. Extra fields are usually less useful and should be requested deliberately.",
+				"Resolve visual material roles by measured numeric color, geometry, opacity and variation before choosing final block IDs; do not infer appearance from block-name semantics. Request a small shortlist and inspect returned evidence. Analysis modes materials/nearest/dense use the bundled model catalog, four geometry classes, eight colour spaces, independent variance mode, exact material families, bilingual fuzzy search and numeric legacy IDs. For nearest, query is #rrggbb or three comma-separated native channel values (hue in turns), or three variances; limit is 1-16. Dense returns colour-space cells only, never edits the world. Existing CSV modes retain the following behaviour. Look up Minecraft block series packages by visual color, block id, geometry/model columns, or full text in MineAgent's block palette table. Results are grouped into series such as oak planks, oak log, smooth sandstone, or deepslate tile so one material family occupies one result slot. For color search, block-entity style blocks are ignored, and packages are ranked by color plus construction usefulness: full cubes with same faces, full cubes with different faces, slabs/stairs, self-supporting irregulars, then dependent irregulars. Default results only include block ids, shape_description, geometry_details, average color, face_color_summary, and different_faces. Use extra_columns only when a specific field is needed; available extras are model_category, shape_family, support_class, average_alpha_coverage, tint_policy, material_tags, model_count, blockstate_model_ref_count, rotated_by_blockstate, model_sources, parent_models, texture_sources, confidence, and notes. Extra fields are usually less useful and should be requested deliberately.",
 				schema(properties(
-						property("mode", enumString("Query mode.", "block_id", "color", "column", "text")),
+						property("mode", enumString("Legacy CSV modes: block_id/color/column/text. Analysis modes: materials (bilingual fuzzy catalog), nearest (colour or variance), dense (paged inverse nearest fill, not world placement).", "block_id", "color", "column", "text", "materials", "nearest", "dense")),
+						property("color_space", enumString("Analysis colour space; default oklab. Hue coordinates use turns, not degrees. XYZ/Lab use D65.", "oklab", "srgb", "linear", "hsv", "hsl", "hsl-bicone", "xyz", "lab")),
+						property("value_mode", enumString("Analysis target: values or whole-material per-channel population variance. Default value.", "value", "variance")),
+						property("geometry_class", enumString("Analysis geometry filter. Flat planes take precedence over size. Default all.", "all", "cube", "planes", "special", "other")),
+						property("sample", enumString("Analysis colour sample; absent face falls back to average. Variance requires average.", "average", "up", "down", "north", "south", "east", "west")),
+						property("group_materials", bool("Analysis: group exact texture/tint families and cake decorations; preserve dyed colours. Default true.")),
+						property("opaque_only", bool("Analysis: restrict alpha coverage to >=0.999. Default false.")),
+						property("include_tinted", bool("Analysis: include reference-biome tinted materials. Default true.")),
+						property("block_ids", stringArray("Analysis: optional allowlist of current block IDs; [] means unrestricted.")),
+						property("search", string("Nearest analysis: optional bilingual fuzzy name/ID/legacy ID filter, max 128 characters. For materials/dense use query instead.")),
+						property("offset", integer("Analysis result offset, 0-200000. Default 0; use next_offset until -1.")),
+						property("page_size", integer("Dense cells per response, 1-256; default 128. Fixed grid pitch 0.052 reserves every filtered material.")),
 						property("query", string("Search value. For color use #rrggbb, r,g,b, or a color phrase such as warm gray, dark green, tan, beige, orange, or blue. For block_id use minecraft:block_id. For text/column use search text.")),
 						property("column", string("Column name for mode=column, such as shape_family, support_class, material_tags, model_category, or confidence. Use empty string for other modes.")),
 						property("limit", string("Maximum returned series packages, 1-16. Use 8 by default.")),
 						property("extra_columns", stringArray("Optional explicit extra CSV columns to return for each package. Use [] by default. Available: model_category, shape_family, support_class, average_alpha_coverage, tint_policy, material_tags, model_count, blockstate_model_ref_count, rotated_by_blockstate, model_sources, parent_models, texture_sources, confidence, notes."))),
-						required("mode", "query", "column", "limit", "extra_columns")),
+						required("mode", "query")),
 				true,
 				MineAgentToolRegistry::blockPaletteQuery));
 		tools.add(tool(
@@ -312,7 +331,7 @@ public final class MineAgentToolRegistry {
 		tools.addAll(PythonTools.tools());
 		tools.add(tool(
 				"mineagent_set_block",
-				"Set one block using pos/block, or up to 65536 entries using blocks=[{pos,block}]. Modes are mutually exclusive. Bulk entries are fully parsed before writes, duplicate positions use the last state, and NBT is unsupported in bulk mode. Optional named mask applies to bulk mode. One history record; hard-clipped to the sandbox with skipped counts.",
+				"Set one block using pos/block, or up to 65536 entries using blocks=[{pos,block}]. Use for isolated repairs or inherently discrete designs; prefer native shape/surface/mesh and module transforms for ordinary solids, curves, straight trim and repeats. Modes are mutually exclusive. Bulk entries are fully parsed before writes, duplicate positions use the last state, and NBT is unsupported in bulk mode. Optional named mask applies to bulk mode. One history record; hard-clipped to the sandbox with skipped counts.",
 				schema(properties(
 						property("pos", string("Target coordinate.")),
 						property("block", string("Minecraft block-state syntax.")),
@@ -516,9 +535,12 @@ public final class MineAgentToolRegistry {
 
 	private static AgentToolOutput blockPaletteQuery(AgentToolContext context, JsonObject arguments) throws Exception {
 		String mode = requireString(arguments, "mode");
+		if (java.util.Set.of("materials", "nearest", "dense").contains(mode)) {
+			return AgentToolOutput.ok(MaterialPalette.load().query(arguments));
+		}
 		String query = requireString(arguments, "query");
 		String column = optionalString(arguments, "column");
-		ParsedInt parsedLimit = GeometryParameterParser.parsePositiveInteger(requireString(arguments, "limit"), "limit");
+		ParsedInt parsedLimit = GeometryParameterParser.parsePositiveInteger(optionalString(arguments, "limit") == null ? "8" : requireString(arguments, "limit"), "limit");
 		BlockPaletteIndex.QueryResult result = BlockPaletteIndex.load().query(mode, query, column == null ? "" : column, parsedLimit.value());
 		List<String> warnings = new ArrayList<>(parsedLimit.warnings());
 		List<String> extraColumns = paletteExtraColumns(arguments, result.headers(), warnings);
@@ -1003,8 +1025,8 @@ public final class MineAgentToolRegistry {
             }
             String maskName=optionalString(arguments,"mask");
             var mask=maskName==null||maskName.isBlank()?null:AgentMaskResolver.resolveNamed(context.sandbox(),context.registryAccess(),maskName);
-            var result=GeometryEditService.placeMesh(level(context),context.sandbox(),states,mask,0,0,warnings,"set_blocks");
-            return editOutputWithStructureImpact(context,result,"set_blocks",states.values().stream().anyMatch(net.minecraft.world.level.block.state.BlockState::isAir));
+            return AgentToolOutput.deferred(GeometryEditService.placeMeshAsync(context.player(),level(context),context.sandbox(),states,mask,0,0,warnings,"set_blocks"),
+                    result -> editOutputWithStructureImpact(context,result,"set_blocks",states.values().stream().anyMatch(net.minecraft.world.level.block.state.BlockState::isAir)));
         }
         if(arguments.has("mask"))throw new IllegalArgumentException("mask requires bulk blocks mode.");
         ParsedBlockPos pos=parsePos(context,arguments,"pos");warnings.addAll(pos.warnings());
@@ -1059,8 +1081,8 @@ public final class MineAgentToolRegistry {
 		warnings.addAll(pos2.warnings());
 		AgentMask sourceMask = sourceMaskFromArguments(context, arguments, warnings);
 		String targetBlockText = requireString(arguments, "target_block");
-		GeometryEditResult result = AgentEditService.replace(level(context), context.sandbox(), sourceMask, block(context, targetBlockText), pos1.pos(), pos2.pos(), warnings);
-		return editOutputWithStructureImpact(context, result, "replace", isAirBlockText(targetBlockText));
+		return AgentToolOutput.deferred(AgentEditService.replaceAsync(context.player(), level(context), context.sandbox(), sourceMask, block(context, targetBlockText), pos1.pos(), pos2.pos(), warnings),
+				result -> editOutputWithStructureImpact(context, result, "replace", isAirBlockText(targetBlockText)));
 	}
 
 	private static AgentToolOutput move(AgentToolContext context, JsonObject arguments) throws Exception {
@@ -1075,22 +1097,23 @@ public final class MineAgentToolRegistry {
 		warnings.addAll(fromReference.warnings());
 		warnings.addAll(toReference.warnings());
 		AgentMask sourceMask = optionalNamedMask(context, arguments, "mask");
-		GeometryEditResult result = AgentEditService.move(level(context), context.sandbox(), sourceMask, pos1.pos(), pos2.pos(), fromReference.pos(), toReference.pos(), bool(arguments, "ignore_air", false), warnings);
-		JsonObject content = editResult(result);
-		if (result.changed() > 0 && result.hasAffectedBounds() && !context.sandbox().structures().empty()) {
-			if (canTraceWholeEdit(result)) {
-				List<String> structureWarnings = new ArrayList<>();
-				List<StructureComponentTracker.Registration> registrations = context.sandbox().structures().move(pos1.pos(), pos2.pos(), fromReference.pos(), toReference.pos(), structureWarnings);
-				if (!registrations.isEmpty() || !structureWarnings.isEmpty()) {
-					addStructureTrace(content, context, registrations, structureWarnings);
+		return AgentToolOutput.deferred(AgentEditService.moveAsync(context.player(), level(context), context.sandbox(), sourceMask, pos1.pos(), pos2.pos(), fromReference.pos(), toReference.pos(), bool(arguments, "ignore_air", false), warnings), result -> {
+			JsonObject content = editResult(result);
+			if (result.changed() > 0 && result.hasAffectedBounds() && !context.sandbox().structures().empty()) {
+				if (canTraceWholeEdit(result)) {
+					List<String> structureWarnings = new ArrayList<>();
+					List<StructureComponentTracker.Registration> registrations = context.sandbox().structures().move(pos1.pos(), pos2.pos(), fromReference.pos(), toReference.pos(), structureWarnings);
+					if (!registrations.isEmpty() || !structureWarnings.isEmpty()) {
+						addStructureTrace(content, context, registrations, structureWarnings);
+					} else {
+						addStructureImpact(content, context, result, "move", false);
+					}
 				} else {
-					addStructureImpact(content, context, result, "move", false);
+					addPartialStructureImpact(content, context, result, "move", true);
 				}
-			} else {
-				addPartialStructureImpact(content, context, result, "move", true);
 			}
-		}
-		return AgentToolOutput.ok(content);
+			return AgentToolOutput.ok(content);
+		});
 	}
 
 	private static AgentToolOutput copy(AgentToolContext context, JsonObject arguments) throws Exception {
@@ -1102,20 +1125,21 @@ public final class MineAgentToolRegistry {
 		warnings.addAll(pos1.warnings());
 		warnings.addAll(pos2.warnings());
 		warnings.addAll(reference.warnings());
-		AgentCopyResult result = AgentEditService.copy(level(context), context.sandbox(), optionalNamedMask(context, arguments, "mask"), pos1.pos(), pos2.pos(), reference.pos(), warnings);
-		List<StructureClipboardEntry> tracedComponents = result.clipboard().empty()
-				? List.of()
-				: context.sandbox().structures().copyEntries(pos1.pos(), pos2.pos(), reference.pos());
-		List<String> copyWarnings = new ArrayList<>(result.warnings());
-		if (!tracedComponents.isEmpty() && (result.skippedOutsideSandbox() > 0
-				|| result.skippedOutsideWorld() > 0 || result.skippedByMask() > 0)) {
-			tracedComponents = List.of();
-			copyWarnings.add("Structure lineage was omitted because this copy was clipped or filtered. Define components for the resulting blocks before reusing them.");
-		}
-		AgentClipboard clipboard = result.clipboard().withStructureComponents(tracedComponents);
-		result = new AgentCopyResult(clipboard, result.candidates(), result.copied(), result.skippedOutsideSandbox(), result.skippedOutsideWorld(), result.skippedByMask(), copyWarnings);
-		context.sandbox().setClipboard(clipboard);
-		return AgentToolOutput.ok(copyResult(result));
+		return AgentToolOutput.deferred(AgentEditService.copyAsync(context.player(), level(context), context.sandbox(), optionalNamedMask(context, arguments, "mask"), pos1.pos(), pos2.pos(), reference.pos(), warnings), result -> {
+			List<StructureClipboardEntry> tracedComponents = result.clipboard().empty()
+					? List.of()
+					: context.sandbox().structures().copyEntries(pos1.pos(), pos2.pos(), reference.pos());
+			List<String> copyWarnings = new ArrayList<>(result.warnings());
+			if (!tracedComponents.isEmpty() && (result.skippedOutsideSandbox() > 0
+					|| result.skippedOutsideWorld() > 0 || result.skippedByMask() > 0)) {
+				tracedComponents = List.of();
+				copyWarnings.add("Structure lineage was omitted because this copy was clipped or filtered. Define components for the resulting blocks before reusing them.");
+			}
+			AgentClipboard clipboard = result.clipboard().withStructureComponents(tracedComponents);
+			result = new AgentCopyResult(clipboard, result.candidates(), result.copied(), result.skippedOutsideSandbox(), result.skippedOutsideWorld(), result.skippedByMask(), copyWarnings);
+			context.sandbox().setClipboard(clipboard);
+			return AgentToolOutput.ok(copyResult(result));
+		});
 	}
 
 	private static AgentToolOutput paste(AgentToolContext context, JsonObject arguments) throws Exception {
@@ -1127,17 +1151,18 @@ public final class MineAgentToolRegistry {
 		List<String> warnings = new ArrayList<>();
 		ParsedBlockPos reference = parsePos(context, arguments, "reference");
 		warnings.addAll(reference.warnings());
-		GeometryEditResult result = AgentEditService.paste(level(context), context.sandbox(), clipboard, optionalNamedMask(context, arguments, "mask"), reference.pos(), bool(arguments, "ignore_air", false), warnings);
-		List<String> structureWarnings = new ArrayList<>();
-		List<StructureComponentTracker.Registration> registrations = canTraceWholeEdit(result)
-				? context.sandbox().structures().pasteEntries(clipboard.structureComponents(), reference.pos(), structureWarnings)
-				: List.of();
-		JsonObject content = editResult(result);
-		addStructureTrace(content, context, registrations, structureWarnings);
-		if (!canTraceWholeEdit(result)) {
-			addPartialStructureImpact(content, context, result, "paste", !clipboard.structureComponents().isEmpty());
-		}
-		return AgentToolOutput.ok(content);
+		return AgentToolOutput.deferred(AgentEditService.pasteAsync(context.player(), level(context), context.sandbox(), clipboard, optionalNamedMask(context, arguments, "mask"), reference.pos(), bool(arguments, "ignore_air", false), warnings), result -> {
+			List<String> structureWarnings = new ArrayList<>();
+			List<StructureComponentTracker.Registration> registrations = canTraceWholeEdit(result)
+					? context.sandbox().structures().pasteEntries(clipboard.structureComponents(), reference.pos(), structureWarnings)
+					: List.of();
+			JsonObject content = editResult(result);
+			addStructureTrace(content, context, registrations, structureWarnings);
+			if (!canTraceWholeEdit(result)) {
+				addPartialStructureImpact(content, context, result, "paste", !clipboard.structureComponents().isEmpty());
+			}
+			return AgentToolOutput.ok(content);
+		});
 	}
 
 	private static AgentToolOutput stack(AgentToolContext context, JsonObject arguments) throws Exception {
@@ -1150,17 +1175,18 @@ public final class MineAgentToolRegistry {
 		warnings.addAll(pos1.warnings());
 		warnings.addAll(pos2.warnings());
 		warnings.addAll(count.warnings());
-		GeometryEditResult result = AgentEditService.stack(level(context), context.sandbox(), optionalNamedMask(context, arguments, "source_mask"), optionalNamedMask(context, arguments, "target_mask"), pos1.pos(), pos2.pos(), axis.direction(), count.value(), warnings);
-		List<String> structureWarnings = new ArrayList<>();
-		List<StructureComponentTracker.Registration> registrations = canTraceWholeEdit(result)
-				? context.sandbox().structures().stack(pos1.pos(), pos2.pos(), axis.direction(), count.value(), structureWarnings)
-				: List.of();
-		JsonObject content = editResult(result);
-		addStructureTrace(content, context, registrations, structureWarnings);
-		if (!canTraceWholeEdit(result)) {
-			addPartialStructureImpact(content, context, result, "stack", !context.sandbox().structures().empty());
-		}
-		return AgentToolOutput.ok(content);
+		return AgentToolOutput.deferred(AgentEditService.stackAsync(context.player(), level(context), context.sandbox(), optionalNamedMask(context, arguments, "source_mask"), optionalNamedMask(context, arguments, "target_mask"), pos1.pos(), pos2.pos(), axis.direction(), count.value(), warnings), result -> {
+			List<String> structureWarnings = new ArrayList<>();
+			List<StructureComponentTracker.Registration> registrations = canTraceWholeEdit(result)
+					? context.sandbox().structures().stack(pos1.pos(), pos2.pos(), axis.direction(), count.value(), structureWarnings)
+					: List.of();
+			JsonObject content = editResult(result);
+			addStructureTrace(content, context, registrations, structureWarnings);
+			if (!canTraceWholeEdit(result)) {
+				addPartialStructureImpact(content, context, result, "stack", !context.sandbox().structures().empty());
+			}
+			return AgentToolOutput.ok(content);
+		});
 	}
 
 	private static AgentToolOutput rotate(AgentToolContext context, JsonObject arguments) throws Exception {
@@ -1173,17 +1199,18 @@ public final class MineAgentToolRegistry {
 		warnings.addAll(pos1.warnings());
 		warnings.addAll(pos2.warnings());
 		warnings.addAll(reference.warnings());
-		GeometryEditResult result = AgentEditService.rotate(level(context), context.sandbox(), pos1.pos(), pos2.pos(), reference.pos(), degrees, warnings);
-		List<String> structureWarnings = new ArrayList<>();
-		List<StructureComponentTracker.Registration> registrations = canTraceWholeEdit(result)
-				? context.sandbox().structures().rotate(pos1.pos(), pos2.pos(), reference.pos(), degrees, structureWarnings)
-				: List.of();
-		JsonObject content = editResult(result);
-		addStructureTrace(content, context, registrations, structureWarnings);
-		if (!canTraceWholeEdit(result)) {
-			addPartialStructureImpact(content, context, result, "rotate", !context.sandbox().structures().empty());
-		}
-		return AgentToolOutput.ok(content);
+		return AgentToolOutput.deferred(AgentEditService.rotateAsync(context.player(), level(context), context.sandbox(), pos1.pos(), pos2.pos(), reference.pos(), degrees, warnings), result -> {
+			List<String> structureWarnings = new ArrayList<>();
+			List<StructureComponentTracker.Registration> registrations = canTraceWholeEdit(result)
+					? context.sandbox().structures().rotate(pos1.pos(), pos2.pos(), reference.pos(), degrees, structureWarnings)
+					: List.of();
+			JsonObject content = editResult(result);
+			addStructureTrace(content, context, registrations, structureWarnings);
+			if (!canTraceWholeEdit(result)) {
+				addPartialStructureImpact(content, context, result, "rotate", !context.sandbox().structures().empty());
+			}
+			return AgentToolOutput.ok(content);
+		});
 	}
 
 	private static AgentToolOutput flip(AgentToolContext context, JsonObject arguments) throws Exception {
@@ -1196,17 +1223,18 @@ public final class MineAgentToolRegistry {
 		warnings.addAll(pos1.warnings());
 		warnings.addAll(pos2.warnings());
 		warnings.addAll(reference.warnings());
-		GeometryEditResult result = AgentEditService.flip(level(context), context.sandbox(), pos1.pos(), pos2.pos(), reference.pos(), mirrorPlane(plane), warnings);
-		List<String> structureWarnings = new ArrayList<>();
-		List<StructureComponentTracker.Registration> registrations = canTraceWholeEdit(result)
-				? context.sandbox().structures().flip(pos1.pos(), pos2.pos(), reference.pos(), plane, structureWarnings)
-				: List.of();
-		JsonObject content = editResult(result);
-		addStructureTrace(content, context, registrations, structureWarnings);
-		if (!canTraceWholeEdit(result)) {
-			addPartialStructureImpact(content, context, result, "flip", !context.sandbox().structures().empty());
-		}
-		return AgentToolOutput.ok(content);
+		return AgentToolOutput.deferred(AgentEditService.flipAsync(context.player(), level(context), context.sandbox(), pos1.pos(), pos2.pos(), reference.pos(), mirrorPlane(plane), warnings), result -> {
+			List<String> structureWarnings = new ArrayList<>();
+			List<StructureComponentTracker.Registration> registrations = canTraceWholeEdit(result)
+					? context.sandbox().structures().flip(pos1.pos(), pos2.pos(), reference.pos(), plane, structureWarnings)
+					: List.of();
+			JsonObject content = editResult(result);
+			addStructureTrace(content, context, registrations, structureWarnings);
+			if (!canTraceWholeEdit(result)) {
+				addPartialStructureImpact(content, context, result, "flip", !context.sandbox().structures().empty());
+			}
+			return AgentToolOutput.ok(content);
+		});
 	}
 
 	private static boolean canTraceWholeEdit(GeometryEditResult result) {
@@ -1225,15 +1253,42 @@ public final class MineAgentToolRegistry {
 	private static AgentToolOutput undo(AgentToolContext context, JsonObject arguments) throws Exception {
 		ParsedInt parsedSteps = GeometryParameterParser.parsePositiveInteger(requireString(arguments, "steps"), "steps");
 		List<String> warnings = singleHistoryStepWarnings(parsedSteps);
-		GeometryEditResult result = applyHistory(context, 1, true, warnings);
-		return AgentToolOutput.ok(editResultWithHistory(context.sandbox(), result));
+		return applyHistoryAsync(context, true, warnings);
 	}
 
 	private static AgentToolOutput redo(AgentToolContext context, JsonObject arguments) throws Exception {
 		ParsedInt parsedSteps = GeometryParameterParser.parsePositiveInteger(requireString(arguments, "steps"), "steps");
 		List<String> warnings = singleHistoryStepWarnings(parsedSteps);
-		GeometryEditResult result = applyHistory(context, 1, false, warnings);
-		return AgentToolOutput.ok(editResultWithHistory(context.sandbox(), result));
+		return applyHistoryAsync(context, false, warnings);
+	}
+
+	private static AgentToolOutput applyHistoryAsync(AgentToolContext context, boolean undo, List<String> warnings) {
+		SandboxSession sandbox = context.sandbox();
+		ServerLevel historyLevel = level(context);
+		AgentEditRecord record = undo ? sandbox.popUndo() : sandbox.popRedo();
+		if (record == null) throw new IllegalStateException(undo ? "No MineAgent undo history is available." : "No MineAgent redo history is available.");
+		java.util.concurrent.CompletableFuture<GeometryEditResult> replay;
+		try { replay = undo ? record.undoAsync(context.player(), sandbox) : record.redoAsync(context.player(), sandbox); }
+		catch (RuntimeException exception) {
+			if (undo) sandbox.pushUndo(record); else sandbox.pushRedo(record);
+			throw exception;
+		}
+		var output = new java.util.concurrent.CompletableFuture<AgentToolOutput>();
+		output.whenComplete((value, failure) -> { if (output.isCancelled()) replay.cancel(false); });
+		// Cancellation can arrive from a provider thread. History stack mutation always returns to the server.
+		replay.whenComplete((result, failure) -> historyLevel.getServer().execute(() -> {
+			if (failure != null) {
+				if (undo) sandbox.pushUndo(record); else sandbox.pushRedo(record);
+				output.completeExceptionally(failure); return;
+			}
+			if (undo) sandbox.pushRedo(record); else sandbox.pushUndo(record);
+			List<String> combined = new ArrayList<>(warnings); combined.addAll(result.warnings());
+			GeometryEditResult finalResult = new GeometryEditResult(result.candidates(), result.changed(), result.unchanged(),
+					result.skippedOutsideSandbox(), result.skippedOutsideWorld(), result.skippedByMask(), result.hasAffectedBounds(),
+					result.affectedMin(), result.affectedMax(), combined);
+			output.complete(AgentToolOutput.ok(editResultWithHistory(sandbox, finalResult)));
+		}));
+		return AgentToolOutput.deferred(output);
 	}
 
 	private static List<String> singleHistoryStepWarnings(ParsedInt parsedSteps) {
@@ -1272,7 +1327,12 @@ public final class MineAgentToolRegistry {
 				if (undo) sandbox.pushUndo(record); else sandbox.pushRedo(record);
 				throw new IllegalStateException("History record is outside the active edit boundary. Restore its sandbox bounds or select permission full before retrying; no blocks were changed and the record was retained.");
 			}
-			GeometryEditResult result = undo ? record.undo(level) : record.redo(level);
+			GeometryEditResult result;
+			try { result = undo ? record.undo(level) : record.redo(level); }
+			catch (RuntimeException exception) {
+				if (undo) sandbox.pushUndo(record); else sandbox.pushRedo(record);
+				throw exception;
+			}
 			if (undo) {
 				sandbox.pushRedo(record);
 				warnings.add("Undid edit record: " + record.label() + ".");

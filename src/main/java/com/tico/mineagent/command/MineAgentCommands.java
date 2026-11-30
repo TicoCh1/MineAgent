@@ -44,6 +44,9 @@ import com.tico.mineagent.sandbox.SandboxSelectorType;
 import com.tico.mineagent.sandbox.SandboxSession;
 import com.tico.mineagent.sandbox.SandboxSessions;
 import com.tico.mineagent.web.MineAgentWebHost;
+import com.tico.mineagent.permission.MineAgentPermissions;
+import com.tico.mineagent.agent.AgentRuntime;
+import com.tico.mineagent.scheduler.ServerEditScheduler;
 
 public final class MineAgentCommands {
 	private static final SimpleCommandExceptionType INCOMPLETE_SANDBOX = new SimpleCommandExceptionType(
@@ -74,10 +77,11 @@ public final class MineAgentCommands {
 
 	private static void registerRoot(CommandDispatcher<CommandSourceStack> dispatcher, CommandBuildContext registryAccess, String literal) {
 		dispatcher.register(Commands.literal(literal)
-				.requires(source -> source.hasPermission(2))
+				.requires(MineAgentPermissions::canBuild)
 				.executes(context -> startCodexHost(context, registryAccess, MineAgentMcpServer.defaultPort()))
 				.then(MineAgentAgentCommands.configure())
 				.then(MineAgentAgentCommands.agent(registryAccess))
+				.then(MineAgentServerCommands.server())
 				.then(web("web", registryAccess))
 				.then(web("host", registryAccess))
 				.then(codex(registryAccess))
@@ -197,6 +201,7 @@ public final class MineAgentCommands {
 
 	private static LiteralArgumentBuilder<CommandSourceStack> history(String name, boolean undo) {
 		return Commands.literal(name)
+				.requires(MineAgentPermissions::canWrite)
 				.executes(context -> applyHistory(context, 1, undo))
 				.then(Commands.argument("steps", IntegerArgumentType.integer(1))
 						.executes(context -> applyHistory(context, IntegerArgumentType.getInteger(context, "steps"), undo)));
@@ -204,6 +209,7 @@ public final class MineAgentCommands {
 
 	private static LiteralArgumentBuilder<CommandSourceStack> web(String name, CommandBuildContext registryAccess) {
 		return Commands.literal(name)
+				.requires(MineAgentPermissions::canManageHost)
 				.executes(context -> startWeb(context, registryAccess, MineAgentWebHost.defaultPort()))
 				.then(Commands.literal("start")
 						.executes(context -> startWeb(context, registryAccess, MineAgentWebHost.defaultPort()))
@@ -217,6 +223,7 @@ public final class MineAgentCommands {
 
 	private static LiteralArgumentBuilder<CommandSourceStack> codex(CommandBuildContext registryAccess) {
 		return Commands.literal("codex")
+				.requires(MineAgentPermissions::canManageHost)
 				.executes(context -> startCodexHost(context, registryAccess, MineAgentMcpServer.defaultPort()))
 				.then(Commands.argument("port", IntegerArgumentType.integer(1024, 65535))
 						.executes(context -> startCodexHost(context, registryAccess, IntegerArgumentType.getInteger(context, "port"))));
@@ -227,6 +234,9 @@ public final class MineAgentCommands {
 	}
 
 	private static int startWeb(CommandContext<CommandSourceStack> context, CommandBuildContext registryAccess, int port) throws CommandSyntaxException {
+		if (!MineAgentPermissions.canManageHost(context.getSource())) {
+			context.getSource().sendFailure(Component.literal("MineAgent Web host administration requires operator permission level 3.")); return 0;
+		}
 		ServerPlayer player = context.getSource().getPlayerOrException();
 		CommandBuildContext resolvedRegistry = registryAccess;
 		if (resolvedRegistry == null) {
@@ -238,15 +248,18 @@ public final class MineAgentCommands {
 		if (result.ok()) {
 			if (result.newlyStarted()) {
 				MineAgentNetworking.openWebUi(player, result.url());
-				MineAgentNetworking.sendAgentLog(player, "ui", "Open MineAgent Web UI: " + result.url());
+				player.sendSystemMessage(Component.literal("Open MineAgent Web UI: " + result.url()));
 			} else {
-				MineAgentNetworking.sendAgentLog(player, "warn", "MineAgent Web UI is already open at " + result.url() + ". Use the existing browser tab to avoid duplicate pages.");
+				MineAgentNetworking.sendAgentLog(player, "warn", "MineAgent Web UI is already open. Use the existing browser tab to avoid duplicate pages.");
 			}
 		}
 		return result.ok() ? 1 : 0;
 	}
 
 	private static int startCodexHost(CommandContext<CommandSourceStack> context, CommandBuildContext registryAccess, int port) throws CommandSyntaxException {
+		if (!MineAgentPermissions.canManageHost(context.getSource())) {
+			context.getSource().sendFailure(Component.literal("MineAgent MCP host administration requires operator permission level 3.")); return 0;
+		}
 		ServerPlayer player = context.getSource().getPlayerOrException();
 		if (registryAccess == null) {
 			MineAgentNetworking.sendAgentLog(player, "error", "MineAgent Codex host cannot start yet because command registry context is not ready.");
@@ -259,21 +272,21 @@ public final class MineAgentCommands {
 		}
 		AgentHostModes.set(player, AgentHostMode.EXTERNAL);
 		MineAgentNetworking.sendAgentLog(player, "ok", "MineAgent host mode set to external for Codex MCP.");
-		MineAgentNetworking.sendAgentLog(player, "ui", "Add this to Codex config.toml: [mcp_servers.mineagent] url = \"" + result.url() + "\"");
+		player.sendSystemMessage(Component.literal("Add this to Codex config.toml: [mcp_servers.mineagent] url = \"" + result.url() + "\""));
 		MineAgentNetworking.sendAgentLog(player, "ui", "Recommended Codex MCP options: enabled = true, default_tools_approval_mode = \"prompt\", tool_timeout_sec = 120.");
 		return 1;
 	}
 
 	private static int stopWeb(CommandContext<CommandSourceStack> context) throws CommandSyntaxException {
 		ServerPlayer player = context.getSource().getPlayerOrException();
-		MineAgentWebHost.instance().stop();
+		MineAgentWebHost.instance().stop(player);
 		MineAgentNetworking.sendAgentLog(player, "ui", "MineAgent Web UI stopped.");
 		return 1;
 	}
 
 	private static int webStatus(CommandContext<CommandSourceStack> context) throws CommandSyntaxException {
 		ServerPlayer player = context.getSource().getPlayerOrException();
-		MineAgentNetworking.sendAgentLog(player, "ui", "MineAgent Web UI: " + MineAgentWebHost.instance().status());
+		player.sendSystemMessage(Component.literal("MineAgent Web UI: " + MineAgentWebHost.instance().status(player)));
 		return 1;
 	}
 
@@ -292,6 +305,10 @@ public final class MineAgentCommands {
 			MineAgentNetworking.sendAgentLog(player, "error", "Unknown MineAgent sandbox permission mode: " + raw);
 			return 0;
 		}
+		if (mode == SandboxPermissionMode.FULL && !MineAgentPermissions.canUseFullAccess(player)) {
+			MineAgentNetworking.sendAgentLog(player, "error", "MineAgent full access requires operator permission level 3."); return 0;
+		}
+		cancelEditing(player);
 		SandboxSessions.get(player).setPermissionMode(mode);
 		SandboxSessions.sync(player);
 		MineAgentNetworking.sendAgentState(player);
@@ -364,40 +381,51 @@ public final class MineAgentCommands {
 
 	private static int applyHistory(CommandContext<CommandSourceStack> context, int steps, boolean undo) throws CommandSyntaxException {
 		ServerPlayer player = context.getSource().getPlayerOrException();
-		SandboxSession session = SandboxSessions.get(player);
-		long candidates = 0L;
-		int changed = 0;
-		int unchanged = 0;
-		int applied = 0;
-		for (int i = 0; i < steps; i++) {
-			AgentEditRecord record = undo ? session.popUndo() : session.popRedo();
-			if (record == null) {
-				break;
-			}
-			GeometryEditResult result = undo ? record.undo((net.minecraft.server.level.ServerLevel) player.level()) : record.redo((net.minecraft.server.level.ServerLevel) player.level());
-			if (undo) {
-				session.pushRedo(record);
-			} else {
-				session.pushUndo(record);
-			}
-			applied++;
-			candidates += result.candidates();
-			changed += result.changed();
-			unchanged += result.unchanged();
-			if (result.hasAffectedBounds()) {
-				MineAgentNetworking.showAgentEditBounds(player, result.affectedMin(), result.affectedMax(), undo ? "undo" : "redo");
-			}
-			for (String warning : result.warnings()) {
-				player.sendSystemMessage(Component.literal("MineAgent " + (undo ? "undo" : "redo") + " warning: " + warning));
-			}
+		if (ServerEditScheduler.isBusy(context.getSource().getServer(), player.getUUID())) {
+			player.sendSystemMessage(Component.literal("MineAgent history cannot start while your queued/running edit is active. Wait for it to finish or stop it.")); return 0;
 		}
-		if (applied == 0) {
+		SandboxSession session = SandboxSessions.get(player);
+		if ((undo ? session.undoCount() : session.redoCount()) == 0) {
 			player.sendSystemMessage(Component.literal(undo ? "No MineAgent undo history is available." : "No MineAgent redo history is available."));
 			return 0;
 		}
-		SandboxSessions.sync(player);
-		player.sendSystemMessage(Component.literal("MineAgent " + (undo ? "undo" : "redo") + " applied " + applied + " record(s): " + changed + " changed, " + unchanged + " unchanged, " + candidates + " candidates."));
-		return applied;
+		applyNextHistory(player, session, steps, undo);
+		return 1;
+	}
+
+	private static void applyNextHistory(ServerPlayer player, SandboxSession session, int remaining, boolean undo) {
+		if (remaining <= 0) return;
+		AgentEditRecord record = undo ? session.popUndo() : session.popRedo();
+		if (record == null) return;
+		CompletableFuture<GeometryEditResult> replay;
+		try {
+			MineAgentPermissions.requireBuild(player);
+			replay = undo ? record.undoAsync(player, session) : record.redoAsync(player, session);
+		} catch (RuntimeException exception) {
+			if (undo) session.pushUndo(record); else session.pushRedo(record);
+			player.sendSystemMessage(Component.literal("MineAgent history rejected: " + exception.getMessage())); return;
+		}
+		replay.whenComplete((result, failure) -> {
+			Runnable complete = () -> {
+				if (failure != null) {
+					if (undo) session.pushUndo(record); else session.pushRedo(record);
+					player.sendSystemMessage(Component.literal("MineAgent history stopped: " + failure.getMessage())); return;
+				}
+				if (undo) session.pushRedo(record); else session.pushUndo(record);
+				if (result.hasAffectedBounds()) MineAgentNetworking.showAgentEditBounds(player, result.affectedMin(), result.affectedMax(), undo ? "undo" : "redo");
+				for (String warning : result.warnings()) player.sendSystemMessage(Component.literal("MineAgent history warning: " + warning));
+				SandboxSessions.sync(player);
+				player.sendSystemMessage(Component.literal("MineAgent " + (undo ? "undo" : "redo") + " replayed one record: " + result.changed() + " changed, " + result.skippedByMask() + " conflicts retained."));
+				if (remaining > 1) applyNextHistory(player, session, remaining - 1, undo);
+			};
+			var server = player.level().getServer();
+			if (server.isSameThread()) complete.run(); else server.execute(complete);
+		});
+	}
+
+	private static void cancelEditing(ServerPlayer player) {
+		AgentRuntime.instance().stop(player);
+		ServerEditScheduler.cancelOwner(player.level().getServer(), player.getUUID());
 	}
 
 	private static int bindTool(CommandContext<CommandSourceStack> context) throws CommandSyntaxException {
@@ -427,6 +455,7 @@ public final class MineAgentCommands {
 		}
 
 		SandboxSession session = SandboxSessions.get(player);
+		cancelEditing(player);
 		session.setSelectorType(type);
 		SandboxSessions.sync(player);
 		player.sendSystemMessage(Component.literal("MineAgent sandbox selector set to " + type.id() + ". This controls the agent sandbox, not a WorldEdit selection."));
@@ -436,6 +465,7 @@ public final class MineAgentCommands {
 	private static int expandVert(CommandContext<CommandSourceStack> context) throws CommandSyntaxException {
 		ServerPlayer player = context.getSource().getPlayerOrException();
 		SandboxSession session = requireCompleteSandbox(player);
+		cancelEditing(player);
 		session.expandVert(player.level().getMinY(), player.level().getMaxY() - 1);
 		SandboxSessions.sync(player);
 		sendSandboxSummary(player, "Expanded sandbox vertically");
@@ -445,6 +475,7 @@ public final class MineAgentCommands {
 	private static int expand(CommandContext<CommandSourceStack> context, int amount, int reverseAmount, List<Direction> directions) throws CommandSyntaxException {
 		ServerPlayer player = context.getSource().getPlayerOrException();
 		SandboxSession session = requireCompleteSandbox(player);
+		cancelEditing(player);
 		session.expand(directions, amount, reverseAmount);
 		SandboxSessions.sync(player);
 		sendSandboxSummary(player, "Expanded sandbox");
@@ -454,6 +485,7 @@ public final class MineAgentCommands {
 	private static int contract(CommandContext<CommandSourceStack> context, int amount, int reverseAmount, List<Direction> directions) throws CommandSyntaxException {
 		ServerPlayer player = context.getSource().getPlayerOrException();
 		SandboxSession session = requireCompleteSandbox(player);
+		cancelEditing(player);
 		if (!session.contract(directions, amount, reverseAmount)) {
 			player.sendSystemMessage(Component.literal("MineAgent sandbox contract rejected because it would invert the sandbox bounds."));
 			return 0;
@@ -466,6 +498,7 @@ public final class MineAgentCommands {
 	private static int shift(CommandContext<CommandSourceStack> context, int amount, List<Direction> directions) throws CommandSyntaxException {
 		ServerPlayer player = context.getSource().getPlayerOrException();
 		SandboxSession session = requireCompleteSandbox(player);
+		cancelEditing(player);
 		session.shift(directions, amount);
 		SandboxSessions.sync(player);
 		sendSandboxSummary(player, "Shifted sandbox");
@@ -475,6 +508,7 @@ public final class MineAgentCommands {
 	private static int outsetInset(CommandContext<CommandSourceStack> context, int amount, boolean inset, boolean horizontalOnly, boolean verticalOnly) throws CommandSyntaxException {
 		ServerPlayer player = context.getSource().getPlayerOrException();
 		SandboxSession session = requireCompleteSandbox(player);
+		cancelEditing(player);
 
 		if (inset) {
 			if (!session.inset(amount, horizontalOnly, verticalOnly)) {

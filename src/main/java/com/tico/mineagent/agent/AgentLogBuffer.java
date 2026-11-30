@@ -23,6 +23,8 @@ public final class AgentLogBuffer {
 		LOGS.clear();
 	}
 
+	public static void clear(ServerPlayer player) { LOGS.remove(player.getUUID()); }
+
 	public static void add(ServerPlayer player, String level, String message) {
 		add(player.getUUID(), level, message, "");
 	}

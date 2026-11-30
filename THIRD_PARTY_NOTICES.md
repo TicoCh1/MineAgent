@@ -20,3 +20,22 @@ Modified for MineAgent on 2026-09-05 and 2026-09-06:
 - `agent/python/PythonProcess`, `PythonSnapshot`, `PythonTools` and `data/mineagent/python/worker.py` implement MineAgent's process, snapshot, restricted Python surface and tool orchestration. No Lua runtime is embedded.
 
 These adaptations are provided without warranty, including implied warranties of merchantability or fitness for a particular purpose, as provided by the GPL. MoreScript's original copyright and license remain applicable to adapted material. No Axiom binaries, MoreScript native binaries, or Minecraft texture assets are bundled by this change.
+
+## Material analysis catalog and colour transforms
+
+Added 2026-10-04. `data/mineagent/block_material_analysis.json` contains derived
+vanilla Minecraft 1.21.10 model/texture statistics, bounds and localized names.
+Minecraft source assets remain Mojang/Microsoft material; no texture images are
+added to the mod by this change.
+
+Historical numeric block aliases derive from EngineHub WorldEdit
+`worldedit-core/src/main/resources/com/sk89q/worldedit/world/registry/legacy.json`
+(https://github.com/EngineHub/WorldEdit), GPL-3.0-or-later. Block-state aliases are
+collapsed to current block IDs and four renamed types are updated. The GPL text is
+bundled as `licenses/WorldEdit-GPL-3.0.txt`.
+
+`palette/PaletteColorSpace.java` retains the MoreScript-derived forward Oklab
+formula noted above. The inverse follows Björn Ottosson
+(https://bottosson.github.io/posts/oklab/, public domain). XYZ/D65 matrices follow
+W3C CSS Color 4 (https://www.w3.org/TR/css-color-4/); CIELAB deliberately retains
+D65 rather than applying the CSS Lab D50 adaptation.

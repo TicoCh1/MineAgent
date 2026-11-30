@@ -118,6 +118,9 @@ public final class ClientGpuCapture {
                 Entity oldCrosshairPickEntity=client.crosshairPickEntity;
                 MobEffectInstance oldNightVision=client.player.getEffect(MobEffects.NIGHT_VISION);
                 MobEffectInstance oldNightVisionCopy=oldNightVision==null?null:new MobEffectInstance(oldNightVision);
+                var mainCamera = client.gameRenderer.getMainCamera();
+                var oldCameraPosition = mainCamera.getPosition();
+                float oldCameraYaw = mainCamera.getYRot(), oldCameraPitch = mainCamera.getXRot();
                 client.hitResult=null;client.crosshairPickEntity=null;
                 java.util.concurrent.atomic.AtomicBoolean depthScheduled=new java.util.concurrent.atomic.AtomicBoolean();
                 try {
@@ -126,10 +129,18 @@ public final class ClientGpuCapture {
                     if(depth) ClientGpuCaptureContext.depthHook(projection -> {depthScheduled.set(true);ClientDepthCapture.read(target,projection)
                             .whenComplete((data,error)->{if(error!=null)depthData.completeExceptionally(error);else depthData.complete(data);});});
                     client.gameRenderer.renderLevel(client.getDeltaTracker());
+                    metadata.add("terrain", ClientGpuCaptureContext.terrainMetadata());
+                    metadata.getAsJsonArray("notes").add("Terrain is collected from the player's currently loaded render area using the requested camera frustum; dirty visible meshes are readied within bounded work before capture.");
                     if(depth && !depthScheduled.get()) throw new IllegalStateException("Renderer did not expose the scene depth capture hook.");
                 } finally {
-                    ClientGpuCaptureContext.end();client.hitResult=oldHitResult;client.crosshairPickEntity=oldCrosshairPickEntity;
-                    restoreNightVision(client,oldNightVisionCopy);
+                    try { ClientGpuCaptureContext.end(); }
+                    finally {
+                        var accessor = (com.tico.mineagent.client.mixin.CameraAccessor) mainCamera;
+                        accessor.mineagent$setPosition(oldCameraPosition);
+                        accessor.mineagent$setRotation(oldCameraYaw, oldCameraPitch);
+                        client.hitResult=oldHitResult;client.crosshairPickEntity=oldCrosshairPickEntity;
+                        restoreNightVision(client,oldNightVisionCopy);
+                    }
                 }
                 rendered=CompletableFuture.completedFuture(null);
             }

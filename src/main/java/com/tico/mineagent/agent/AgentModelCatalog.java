@@ -56,9 +56,14 @@ public final class AgentModelCatalog {
 		if (apiKey == null || apiKey.isBlank()) {
 			return CompletableFuture.completedFuture(new Result(provider, defaults(provider), "fallback", "Enter an API key before refreshing the online model list."));
 		}
+		String safeKey;
+		try { safeKey = new AgentCredentials(AgentProviderType.byId(provider), "model-list", apiKey).apiKey(); }
+		catch (IllegalArgumentException exception) {
+			return CompletableFuture.completedFuture(new Result(provider, defaults(provider), "fallback", "Invalid API key format; use printable ASCII without whitespace."));
+		}
 		return CompletableFuture.supplyAsync(() -> {
 			try {
-				return "claude".equals(provider) ? fetchClaude(apiKey.trim()) : fetchOpenAi(apiKey.trim());
+				return "claude".equals(provider) ? fetchClaude(safeKey) : fetchOpenAi(safeKey);
 			} catch (Exception exception) {
 				if (exception instanceof InterruptedException) {
 					Thread.currentThread().interrupt();

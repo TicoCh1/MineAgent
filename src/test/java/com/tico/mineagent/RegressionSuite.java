@@ -45,6 +45,12 @@ public final class RegressionSuite {
 		checks += CaptureRegressionTests.run();
 		checks += MeshRegressionTests.run();
 		checks += PythonRegressionTests.run();
+		checks += PaletteRegressionTests.run();
+		checks += EditSchedulingRegressionTests.run();
+		checks += ServerRoutingRegressionTests.run();
+		checks += NetworkSecurityRegressionTests.run();
+		checks += ProjectAuditRegressionTests.run();
+		checks += PromptEvaluationBridge.run();
 		System.out.println("MineAgent regression checks passed: " + checks);
 	}
 

@@ -8,14 +8,21 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 
 public record AgentBlockSnapshot(BlockPos pos, BlockState state, CompoundTag blockEntityTag) {
+	public AgentBlockSnapshot {
+		pos = pos.immutable();
+		blockEntityTag = blockEntityTag == null ? null : blockEntityTag.copy();
+	}
+
 	public static AgentBlockSnapshot capture(ServerLevel level, BlockPos pos) {
+		requireServerThread(level);
 		BlockState state = level.getBlockState(pos);
 		BlockEntity blockEntity = level.getBlockEntity(pos);
 		CompoundTag tag = blockEntity == null ? null : blockEntity.saveWithFullMetadata(level.registryAccess());
-		return new AgentBlockSnapshot(pos.immutable(), state, tag == null ? null : tag.copy());
+		return new AgentBlockSnapshot(pos, state, tag);
 	}
 
 	public boolean place(ServerLevel level) {
+		requireServerThread(level);
 		boolean changed = level.setBlock(pos, state, Block.UPDATE_ALL);
 		if (blockEntityTag != null) {
 			BlockEntity blockEntity = BlockEntity.loadStatic(pos, state, blockEntityTag.copy(), level.registryAccess());
@@ -29,6 +36,10 @@ public record AgentBlockSnapshot(BlockPos pos, BlockState state, CompoundTag blo
 			changed = true;
 		}
 		return changed;
+	}
+
+	private static void requireServerThread(ServerLevel level) {
+		if (!level.getServer().isSameThread()) throw new IllegalStateException("World/NBT snapshots require the server thread.");
 	}
 
 	public boolean sameBlockData(AgentBlockSnapshot other) {

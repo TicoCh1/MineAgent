@@ -80,6 +80,7 @@ public final class ClientAgentUiState {
 	}
 
 	public static void registerReceivers() {
+		ClientPlayNetworking.registerGlobalReceiver(com.tico.mineagent.network.CaptureUploadReadyPayload.ID, (payload, context) -> {});
 		ClientPlayNetworking.registerGlobalReceiver(AgentUiStatePayload.ID, (payload, context) -> context.client().execute(() -> {
 			apply(payload);
 			if (payload.openScreen()) {
@@ -92,7 +93,7 @@ public final class ClientAgentUiState {
 		}));
 		ClientPlayNetworking.registerGlobalReceiver(WebUiOpenPayload.ID, (payload, context) -> context.client().execute(() -> {
 			Util.getPlatform().openUri(payload.url());
-			addLog("ui", "MineAgent Web UI opened: " + payload.url());
+			addLog("ui", "MineAgent Web UI opened with a private session link.");
 		}));
 		ClientPlayNetworking.registerGlobalReceiver(AgentClientSyncRequestPayload.ID, (payload, context) -> context.client().execute(() -> runClientSyncRequest(payload)));
 		ClientPlayNetworking.registerGlobalReceiver(RaycastRequestPayload.ID, (payload, context) -> context.client().execute(() -> runRaycastRequest(payload)));
@@ -202,7 +203,7 @@ public final class ClientAgentUiState {
 			return;
 		}
 
-		ClientPlayNetworking.send(new RaycastResultPayload(
+		com.tico.mineagent.client.capture.ClientCaptureUpload.send(new RaycastResultPayload(
 				payload.requestId(),
 				true,
 				result.mode(),
@@ -268,7 +269,7 @@ public final class ClientAgentUiState {
 				if (payload.requestId() <= 0 || !ClientPlayNetworking.canSend(GpuCaptureResultPayload.ID)) {
 					return;
 				}
-				ClientPlayNetworking.send(new GpuCaptureResultPayload(
+				com.tico.mineagent.client.capture.ClientCaptureUpload.send(new GpuCaptureResultPayload(
 						payload.requestId(),
 						true,
 						result.type(),

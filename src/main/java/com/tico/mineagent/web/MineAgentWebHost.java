@@ -25,7 +25,8 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -52,6 +53,7 @@ import com.tico.mineagent.sandbox.SandboxConfigStore;
 import com.tico.mineagent.sandbox.SandboxPermissionMode;
 import com.tico.mineagent.sandbox.SandboxSession;
 import com.tico.mineagent.sandbox.SandboxSessions;
+import com.tico.mineagent.permission.MineAgentPermissions;
 
 public final class MineAgentWebHost {
 	private static final MineAgentWebHost INSTANCE = new MineAgentWebHost();
@@ -62,6 +64,7 @@ public final class MineAgentWebHost {
 	private HttpServer httpServer;
 	private ExecutorService httpExecutor;
 	private volatile ActiveSession activeSession;
+	private final ThreadLocal<ActiveSession> authorizedSession = new ThreadLocal<>();
 	private int port = DEFAULT_PORT;
 
 	private MineAgentWebHost() {
@@ -73,47 +76,59 @@ public final class MineAgentWebHost {
 
 	public synchronized StartResult start(ServerPlayer player, CommandBuildContext registryAccess, int requestedPort, boolean openBrowser) {
 		int resolvedPort = requestedPort <= 0 ? DEFAULT_PORT : requestedPort;
+		if (!MineAgentPermissions.canManageHost(player)) {
+			return new StartResult(false, false, "MineAgent Web UI hosting requires permission level 3.", resolvedPort, "");
+		}
+		if (resolvedPort > 65535) return new StartResult(false, false, "Web UI port must be between 1 and 65535.", resolvedPort, "");
 		MinecraftServer server = ((ServerLevel) player.level()).getServer();
-		activeSession = new ActiveSession(server, player.getUUID(), registryAccess);
-		AgentHostModes.set(player, AgentHostMode.INTERNAL);
+		if (httpServer != null && activeSession != null && (!activeSession.playerId().equals(player.getUUID()) || activeSession.server() != server)) {
+			return new StartResult(false, false, "MineAgent Web UI is already owned by another player; its session cannot be replaced.", port, "");
+		}
 
 		if (httpServer != null && port == resolvedPort) {
+			String privateUrl = sessionUrl(resolvedPort, activeSession);
 			if (openBrowser) {
-				openBrowser(url(resolvedPort));
+				openBrowser(privateUrl);
 			}
-			return new StartResult(true, false, "MineAgent Web UI already running for " + player.getName().getString() + " at " + url(resolvedPort) + ".", resolvedPort, url(resolvedPort));
+			return new StartResult(true, false, "MineAgent Web UI already running for " + player.getName().getString() + " at " + url(resolvedPort) + ".", resolvedPort, privateUrl);
 		}
 		if (httpServer != null) {
 			stop();
-			activeSession = new ActiveSession(server, player.getUUID(), registryAccess);
-			AgentHostModes.set(player, AgentHostMode.INTERNAL);
 		}
+		ActiveSession session = new ActiveSession(server, player.getUUID(), registryAccess, WebRequestSecurity.newToken());
+		activeSession = session;
+		AgentHostModes.set(player, AgentHostMode.INTERNAL);
 
 		try {
 			httpServer = HttpServer.create(new InetSocketAddress("127.0.0.1", resolvedPort), 0);
 			httpServer.createContext("/", this::handle);
-			httpExecutor = Executors.newCachedThreadPool(runnable -> {
+			httpExecutor = new ThreadPoolExecutor(4, 4, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(32), runnable -> {
 				Thread thread = new Thread(runnable, "MineAgent Web UI HTTP");
 				thread.setDaemon(true);
 				return thread;
-			});
+			}, new ThreadPoolExecutor.AbortPolicy());
 			httpServer.setExecutor(httpExecutor);
 			httpServer.start();
 			port = resolvedPort;
 			if (openBrowser) {
-				openBrowser(url(resolvedPort));
+				openBrowser(sessionUrl(resolvedPort, session));
 			}
 			MineAgent.LOGGER.info("MineAgent Web UI started at {}", url(resolvedPort));
 			AgentLogBuffer.add(player, "ui", "MineAgent Web UI started at " + url(resolvedPort) + ".");
-			return new StartResult(true, true, "MineAgent Web UI started for " + player.getName().getString() + " at " + url(resolvedPort) + ".", resolvedPort, url(resolvedPort));
+			return new StartResult(true, true, "MineAgent Web UI started for " + player.getName().getString() + " at " + url(resolvedPort) + ".", resolvedPort, sessionUrl(resolvedPort, session));
 		} catch (IOException exception) {
 			httpServer = null;
+			activeSession = null;
 			if (httpExecutor != null) {
 				httpExecutor.shutdownNow();
 				httpExecutor = null;
 			}
 			return new StartResult(false, false, "MineAgent Web UI failed to start on 127.0.0.1:" + resolvedPort + ": " + exception.getMessage(), resolvedPort, url(resolvedPort));
 		}
+	}
+
+	public synchronized void disconnect(UUID playerId) {
+		if (activeSession != null && activeSession.playerId().equals(playerId)) stop();
 	}
 
 	public synchronized void stop() {
@@ -126,6 +141,20 @@ public final class MineAgentWebHost {
 			httpExecutor = null;
 		}
 		activeSession = null;
+	}
+
+	public synchronized void stop(ServerPlayer player) {
+		MineAgentPermissions.requireHost(player);
+		if (activeSession != null && !activeSession.playerId().equals(player.getUUID()) && !MineAgentPermissions.canManageServer(player))
+			throw new IllegalStateException("Only the listener owner or a level 4 administrator may stop this Web UI.");
+		stop();
+	}
+
+	public synchronized String status(ServerPlayer player) {
+		MineAgentPermissions.requireHost(player);
+		if (activeSession != null && !activeSession.playerId().equals(player.getUUID()) && !MineAgentPermissions.canManageServer(player))
+			return "web UI running for another player";
+		return status();
 	}
 
 	public synchronized String status() {
@@ -147,21 +176,27 @@ public final class MineAgentWebHost {
 
 	private void handle(HttpExchange exchange) throws IOException {
 		Headers headers = exchange.getResponseHeaders();
-		headers.add("Access-Control-Allow-Origin", "http://127.0.0.1:" + port);
-		headers.add("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-		headers.add("Access-Control-Allow-Headers", "content-type");
-		if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
-			exchange.sendResponseHeaders(204, -1);
+		headers.set("Cache-Control", "no-store");
+		headers.set("X-Content-Type-Options", "nosniff");
+		headers.set("Referrer-Policy", "no-referrer");
+		headers.set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'");
+		if (!WebRequestSecurity.localAuthority(exchange.getRequestHeaders().getFirst("Host"), exchange.getRequestHeaders().getFirst("Origin"), port)) {
+			writePlain(exchange, 403, "MineAgent Web UI rejects non-loopback Host or Origin.");
+			exchange.close();
 			return;
 		}
 
 		String path = exchange.getRequestURI().getPath();
 		try {
 			if ("/".equals(path) || "/index.html".equals(path)) {
+				if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) throw new ApiException(405, "Web UI page requires GET.");
 				writeHtml(exchange, 200, INDEX_HTML);
 				return;
 			}
 			if (path.startsWith("/api/")) {
+				ActiveSession session = requireSession();
+				if (!WebRequestSecurity.authenticated(exchange.getRequestHeaders().getFirst("Authorization"), session.token())) throw new ApiException(401, "Web UI session token is required. Open the private link supplied in game.");
+				authorizedSession.set(session);
 				handleApi(exchange, path);
 				return;
 			}
@@ -177,6 +212,9 @@ public final class MineAgentWebHost {
 			body.addProperty("ok", false);
 			body.addProperty("error", exception.getMessage());
 			writeJson(exchange, 500, body);
+		} finally {
+			authorizedSession.remove();
+			exchange.close();
 		}
 	}
 
@@ -220,19 +258,15 @@ public final class MineAgentWebHost {
 		object.addProperty("awaiting_sandbox_expansion", AgentRuntime.instance().isAwaitingSandboxExpansion(player));
 		object.addProperty("sandbox_expansion_summary", AgentRuntime.instance().sandboxExpansionSummary(player));
 		object.addProperty("host_mode", AgentHostModes.get(player).id());
-		AgentConfigStore.configured(player).ifPresentOrElse(credentials -> {
-			JsonObject config = new JsonObject();
-			config.addProperty("configured", true);
-			config.addProperty("provider", credentials.provider().id());
-			config.addProperty("model", credentials.model());
-			object.add("config", config);
-		}, () -> {
-			JsonObject config = new JsonObject();
-			config.addProperty("configured", false);
-			config.addProperty("provider", "openai");
-			config.addProperty("model", "");
-			object.add("config", config);
-		});
+		object.addProperty("agent_route", com.tico.mineagent.server.ServerAgentRouter.summary(player));
+		var route = com.tico.mineagent.server.ServerAgentRouter.routeState(player);
+		JsonObject config = new JsonObject();
+		config.addProperty("configured", route.configured());
+		config.addProperty("provider", route.provider().isBlank() ? "openai" : route.provider());
+		config.addProperty("model", route.model());
+		config.addProperty("pipeline", route.pipeline());
+		config.addProperty("profile", route.profile());
+		object.add("config", config);
 		object.add("projects", MineAgentProjectStore.index(player, sandbox));
 		object.add("sandbox", SandboxConfigStore.summary(player, sandbox));
 		object.add("plan", AgentPlanStates.snapshot(player).toJsonObject());
@@ -258,6 +292,7 @@ public final class MineAgentWebHost {
 
 	private ModelRequest modelRequest(JsonObject body) throws Exception {
 		return withPlayer((player, sandbox, session) -> {
+			if (!MineAgentPermissions.canConfigurePersonal(player)) throw new ApiException(403, "Model selection is managed by the server profile. Personal model-list refresh is disabled.");
 			AgentProviderType provider = requireProvider(body);
 			String apiKey = optionalString(body, "api_key", "");
 			if (apiKey.isBlank()) {
@@ -266,11 +301,13 @@ public final class MineAgentWebHost {
 					apiKey = configured.get().apiKey();
 				}
 			}
+			if (!apiKey.isBlank()) apiKey = new AgentCredentials(provider, "model-list", apiKey).apiKey();
 			return new ModelRequest(player.getUUID(), provider.id(), apiKey);
 		});
 	}
 
 	private JsonObject configure(ServerPlayer player, JsonObject body) {
+		if (!MineAgentPermissions.canConfigurePersonal(player)) throw new ApiException(403, "Personal API configuration is unavailable in the server-managed pipeline.");
 		AgentProviderType provider = requireProvider(body);
 		String model = requireString(body, "model");
 		String apiKey = optionalString(body, "api_key", "");
@@ -293,6 +330,7 @@ public final class MineAgentWebHost {
 	}
 
 	private JsonObject project(ServerPlayer player, SandboxSession sandbox, JsonObject body) throws IOException {
+		if (AgentRuntime.instance().isRunning(player)) throw new ApiException(409, "Stop the active agent before changing projects.");
 		String action = optionalString(body, "action", "select");
 		if (!java.util.Set.of("select", "create", "rename").contains(action)) {
 			throw new IllegalArgumentException("Project action must be select, create, or rename.");
@@ -328,6 +366,8 @@ public final class MineAgentWebHost {
 	}
 
 	private JsonObject sandbox(ServerPlayer player, SandboxSession sandbox, JsonObject body) throws IOException {
+		AgentRuntime.instance().stop(player);
+		MineAgentNetworking.cancelPendingRequests(player.getUUID());
 		String scope = optionalString(body, "scope", "project");
 		String source = optionalString(body, "source", "manual");
 		boolean apply = optionalBoolean(body, "apply", true);
@@ -342,6 +382,7 @@ public final class MineAgentWebHost {
 		}
 
 		SandboxPermissionMode permission = permission(body, sandbox.permissionMode());
+		requireSandboxPermission(player, permission);
 		BlockPos min = permission == SandboxPermissionMode.FULL ? null : pos(body.getAsJsonObject("min"));
 		BlockPos max = permission == SandboxPermissionMode.FULL ? null : pos(body.getAsJsonObject("max"));
 		JsonObject result;
@@ -359,6 +400,9 @@ public final class MineAgentWebHost {
 
 	private JsonObject permission(ServerPlayer player, SandboxSession sandbox, JsonObject body) throws IOException {
 		SandboxPermissionMode mode = permission(body, sandbox.permissionMode());
+		requireSandboxPermission(player, mode);
+		AgentRuntime.instance().stop(player);
+		MineAgentNetworking.cancelPendingRequests(player.getUUID());
 		sandbox.setPermissionMode(mode);
 		JsonObject saved = SandboxConfigStore.saveProject(player, sandbox,
 				sandbox.hasCompleteBounds() ? sandbox.min() : null,
@@ -380,11 +424,12 @@ public final class MineAgentWebHost {
 		String model = optionalString(body, "model", "");
 		String apiKey = optionalString(body, "api_key", "");
 		if (!apiKey.isBlank()) {
+			if (!MineAgentPermissions.canConfigurePersonal(player)) throw new ApiException(403, "Personal API configuration is unavailable in the server-managed pipeline.");
 			if (model.isBlank()) {
 				throw new IllegalArgumentException("Model is required when setting an API key.");
 			}
 			AgentConfigStore.configure(player, new AgentCredentials(provider, model, apiKey));
-		} else if (!model.isBlank()) {
+		} else if (!model.isBlank() && MineAgentPermissions.canConfigurePersonal(player)) {
 			Optional<AgentCredentials> configured = AgentConfigStore.configured(player);
 			if (configured.isPresent() && configured.get().provider() == provider && !model.equals(configured.get().model())) {
 				AgentConfigStore.configure(player, new AgentCredentials(provider, model, configured.get().apiKey()));
@@ -462,10 +507,7 @@ public final class MineAgentWebHost {
 					future.completeExceptionally(new IllegalStateException("MineAgent Web UI target player is no longer online."));
 					return;
 				}
-				if (!player.createCommandSourceStack().hasPermission(2)) {
-					future.completeExceptionally(new IllegalStateException("MineAgent Web UI target player no longer has permission level 2."));
-					return;
-				}
+				MineAgentPermissions.requireBuild(player);
 				SandboxSession sandbox = SandboxSessions.get(player);
 				future.complete(action.run(player, sandbox, session));
 			} catch (Exception exception) {
@@ -488,6 +530,8 @@ public final class MineAgentWebHost {
 	}
 
 	private synchronized ActiveSession requireSession() {
+		ActiveSession authorized = authorizedSession.get();
+		if (authorized != null && authorized != activeSession) throw new ApiException(401, "Web UI session was revoked.");
 		if (activeSession == null) {
 			throw new ApiException(409, "MineAgent Web UI has no active player session. Run //mineagent web start in game first.");
 		}
@@ -495,11 +539,17 @@ public final class MineAgentWebHost {
 	}
 
 	private static JsonObject requestBody(HttpExchange exchange) throws IOException {
-		String raw = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+		String contentType = exchange.getRequestHeaders().getFirst("Content-Type");
+		if (contentType == null || !contentType.toLowerCase(Locale.ROOT).startsWith("application/json")) throw new ApiException(415, "Request body requires application/json.");
+		String raw;
+		try { raw = WebRequestSecurity.readBody(exchange.getRequestBody()); }
+		catch (WebRequestSecurity.BodyTooLargeException exception) { throw new ApiException(413, exception.getMessage()); }
 		if (raw.isBlank()) {
 			return new JsonObject();
 		}
-		JsonElement parsed = JsonParser.parseString(raw);
+		JsonElement parsed;
+		try { parsed = JsonParser.parseString(raw); }
+		catch (com.google.gson.JsonParseException exception) { throw new ApiException(400, "Request body contains invalid JSON."); }
 		if (!parsed.isJsonObject()) {
 			throw new ApiException(400, "Request body must be a JSON object.");
 		}
@@ -529,6 +579,10 @@ public final class MineAgentWebHost {
 			throw new IllegalArgumentException("Unknown sandbox permission mode: " + raw);
 		}
 		return mode;
+	}
+
+	private static void requireSandboxPermission(ServerPlayer player, SandboxPermissionMode mode) {
+		if (mode == SandboxPermissionMode.FULL && !MineAgentPermissions.canUseFullAccess(player)) throw new ApiException(403, "Full world access requires permission level 3.");
 	}
 
 	private static String uniqueProjectId(ServerPlayer player, String prompt) {
@@ -581,9 +635,15 @@ public final class MineAgentWebHost {
 			throw new IllegalArgumentException("Missing coordinate object.");
 		}
 		return new BlockPos(
-				object.get("x").getAsInt(),
-				object.get("y").getAsInt(),
-				object.get("z").getAsInt());
+				coordinate(object, "x"), coordinate(object, "y"), coordinate(object, "z"));
+	}
+
+	private static int coordinate(JsonObject object, String name) {
+		JsonElement value = object.get(name);
+		if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) throw new IllegalArgumentException("Coordinate " + name + " must be an integer.");
+		double number = value.getAsDouble();
+		if (!Double.isFinite(number) || number != Math.rint(number) || number < Integer.MIN_VALUE || number > Integer.MAX_VALUE) throw new IllegalArgumentException("Coordinate " + name + " must be a finite integer within the block coordinate range.");
+		return (int) number;
 	}
 
 	private static String requireString(JsonObject body, String name) {
@@ -598,13 +658,20 @@ public final class MineAgentWebHost {
 		if (!body.has(name) || body.get(name).isJsonNull()) {
 			return fallback;
 		}
-		return body.get(name).getAsString().trim();
+		JsonElement value = body.get(name);
+		if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) throw new IllegalArgumentException(name + " must be a string.");
+		String text = value.getAsString().trim();
+		int maximum = switch (name) { case "provider" -> 16; case "model", "title" -> 256; case "project_id" -> 96; case "action", "scope", "source", "permission_mode" -> 32; default -> 8192; };
+		if (text.length() > maximum) throw new IllegalArgumentException(name + " exceeds its text limit.");
+		if ("api_key".equals(name) && text.chars().anyMatch(Character::isISOControl)) throw new IllegalArgumentException("API key must not contain control characters.");
+		return text;
 	}
 
 	private static boolean optionalBoolean(JsonObject body, String name, boolean fallback) {
 		if (!body.has(name) || body.get(name).isJsonNull()) {
 			return fallback;
 		}
+		if (!body.get(name).isJsonPrimitive() || !body.getAsJsonPrimitive(name).isBoolean()) throw new IllegalArgumentException(name + " must be boolean.");
 		return body.get(name).getAsBoolean();
 	}
 
@@ -648,11 +715,12 @@ public final class MineAgentWebHost {
 	private static String url(int port) {
 		return "http://127.0.0.1:" + port + "/";
 	}
+	private static String sessionUrl(int port, ActiveSession session) { return url(port) + "#token=" + session.token(); }
 
 	public record StartResult(boolean ok, boolean newlyStarted, String message, int port, String url) {
 	}
 
-	private record ActiveSession(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess) {
+	private record ActiveSession(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess, String token) {
 	}
 
 	private record ModelRequest(UUID playerId, String providerId, String apiKey) {
@@ -686,6 +754,7 @@ public final class MineAgentWebHost {
 			  <style>
 			    :root{color-scheme:dark;--bg:#131313;--rail:#1b1b1b;--panel:#202020;--panel2:#2b2b2b;--line:#303030;--text:#f2f2f2;--muted:#9a9a9a;--soft:#c9c9c9;--accent:#d8d8d8;--ok:#4ade80;--warn:#fbbf24;--bad:#fb7185}
 			    *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 Inter,ui-sans-serif,system-ui,Segoe UI,Arial,sans-serif}
+			    *{scrollbar-width:thin;scrollbar-color:#525252 #171717}::-webkit-scrollbar{width:9px;height:9px}::-webkit-scrollbar-track{background:#171717}::-webkit-scrollbar-thumb{background:#525252;border:2px solid #171717;border-radius:8px}::-webkit-scrollbar-thumb:hover{background:#707070}select{color-scheme:dark}select option{background:#202020;color:#f2f2f2}select option:checked{background:#404040}
 			    button,input,select,textarea{font:inherit} button{border:1px solid #4a4a4a;background:#2d2d2d;color:var(--text);border-radius:8px;padding:8px 12px;cursor:pointer} button:hover{background:#383838} button.primary{background:#e8e8e8;border-color:#e8e8e8;color:#111} button.danger{background:#3a2024;border-color:#74323a;color:#ffd8de} button.icon{width:34px;height:34px;padding:0;border-radius:10px} button.compact{padding:6px 10px}
 			    input,select,textarea{width:100%;background:#171717;color:var(--text);border:1px solid #3a3a3a;border-radius:8px;padding:9px 10px;outline:none} input:focus,select:focus,textarea:focus{border-color:#777} textarea{resize:none;min-height:96px;max-height:210px}
 			    label{display:block;color:var(--muted);font-size:12px;margin:12px 0 5px}.app{display:grid;grid-template-columns:248px minmax(480px,1fr) 300px;min-height:100vh}.sidebar{background:var(--rail);border-right:1px solid var(--line);padding:14px;display:flex;flex-direction:column;gap:12px}.main{display:flex;flex-direction:column;min-width:0}.right{background:#181818;border-left:1px solid var(--line);padding:16px}
@@ -778,6 +847,10 @@ public final class MineAgentWebHost {
 			    </div>
 			  </div>
 			  <script>
+			    const fragmentToken=new URLSearchParams(location.hash.slice(1)).get('token');
+			    if(fragmentToken){sessionStorage.setItem('mineagentToken',fragmentToken);history.replaceState(null,'',location.pathname);}
+			    const sessionToken=fragmentToken||sessionStorage.getItem('mineagentToken')||'';
+			    const authHeaders={'Authorization':'Bearer '+sessionToken};
 			    let state=null, selectedProject=null, newProject=false, titleTouched=false, permissionDirty=false, boundsTouched=false, modelOptions=[], localLogs=[];
 			    const $=id=>document.getElementById(id);
 			    $('projectTitleEdit').addEventListener('input',()=>titleTouched=true);
@@ -791,12 +864,17 @@ public final class MineAgentWebHost {
 			    function drawerBackdrop(e){ if(e.target.id==='settingsDrawer') closeSettings(); }
 			    function esc(s){ return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 			    function log(msg){ localLogs.push({time:new Date().toISOString(),level:'local',message:msg,detail:''}); if(localLogs.length>40) localLogs.shift(); renderLogs(); }
-			    async function api(path, body){ const r=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body||{})}); const j=await r.json(); if(!j.ok) throw new Error(j.error||'request failed'); return j.result; }
-			    async function refresh(){ try{ const r=await fetch('/api/state'); const j=await r.json(); if(!j.ok) throw new Error(j.error); state=j.result; render(); }catch(e){ $('agentStatus').textContent=e.message; } }
+			    async function api(path, body){ const r=await fetch(path,{method:'POST',headers:{...authHeaders,'content-type':'application/json'},body:JSON.stringify(body||{})}); const j=await r.json(); if(!j.ok) throw new Error(j.error||'request failed'); return j.result; }
+			    async function refresh(){ try{ const r=await fetch('/api/state',{headers:authHeaders}); const j=await r.json(); if(!j.ok) throw new Error(j.error); state=j.result; render(); }catch(e){ $('agentStatus').textContent=e.message; } }
 			    function render(){
 			      $('player').textContent=`${state.player}`;
 			      $('agentStatus').textContent=state.status;
 			      $('provider').value=state.config.provider||'openai';
+			      const managed=state.config.pipeline==='server_managed';
+			      ['provider','model','apiKey'].forEach(id=>$(id).disabled=managed);
+			      document.querySelector('[onclick="refreshModels()"]').disabled=managed;
+			      document.querySelector('[onclick="saveApiConfig()"]').disabled=managed;
+			      $('apiKey').placeholder=managed?'Managed by the server profile':'session memory only';
 			      ensureModelOptions(state.config.provider||'openai',state.config.model||'');
 			      const active=state.projects.active_project_id;
 			      if(!selectedProject) selectedProject=active;
@@ -805,7 +883,7 @@ public final class MineAgentWebHost {
 			      const current=list.find(p=>p.id===selectedProject);
 			      $('projectTitle').textContent=current?.title||selectedProject||active||'New project';
 			      const s=state.sandbox.active_session||{};
-			      $('runStatus').innerHTML=`<div>Project: <b>${esc(s.active_project_id||active)}</b></div><div>Bounds: <b>${s.permission_mode==='full'?'unrestricted':s.complete?esc(s.bounds):'incomplete'}</b></div><div>Permission: <b>${esc(s.permission_mode||'strict')}</b></div><div>Provider: <b>${esc(state.config.provider||'openai')} ${esc(state.config.model||'')}</b></div><div>Steps: <b>${state.completed_steps||0}</b></div>`;
+			      $('runStatus').innerHTML=`<div>Project: <b>${esc(s.active_project_id||active)}</b></div><div>Bounds: <b>${s.permission_mode==='full'?'unrestricted':s.complete?esc(s.bounds):'incomplete'}</b></div><div>Permission: <b>${esc(s.permission_mode||'strict')}</b></div><div>Agent route: <b>${esc(state.agent_route||'player_configured')}</b></div><div>Provider: <b>${esc(state.config.provider||'openai')} ${esc(state.config.model||'')}</b></div><div>Steps: <b>${state.completed_steps||0}</b></div>`;
 			      $('projectSettings').innerHTML=current?`<div>Active project: <b>${esc(current.id)}</b></div><div>Mode: <b>${newProject?'fresh new run':'continue saved project'}</b></div>`:'<div>No active project.</div>';
 			      if(!titleTouched) $('projectTitleEdit').value=current?.title||'';
 			      $('sandboxStatus').innerHTML=`<div>Active bounds: <b>${s.permission_mode==='full'?'unrestricted':s.complete?esc(s.bounds):'incomplete'}</b></div><div>Global sandbox: <b>${state.sandbox.global.exists?'saved':'none'}</b></div><div>Project sandbox: <b>${state.sandbox.project.exists?'saved':'none'}</b></div>`;

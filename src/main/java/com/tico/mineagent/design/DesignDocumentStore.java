@@ -33,6 +33,7 @@ public final class DesignDocumentStore {
 	private static final int MAX_IMAGE_DIMENSION = 2048;
 	private static final int MAX_IMAGES_PER_WRITE = 8;
 	private static final int MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+	private static final long MAX_DECODED_PIXELS = 16_777_216;
 
 	private DesignDocumentStore() {
 	}
@@ -376,12 +377,14 @@ public final class DesignDocumentStore {
 			JsonObject input = element.getAsJsonObject();
 			String name = safeImageName(optional(input, "name"), documentId, index);
 			String base64 = required(input, "data_base64");
-			byte[] bytes = Base64.getDecoder().decode(stripDataUrlPrefix(base64));
+			String encodedInput = stripDataUrlPrefix(base64);
+			if (encodedInput.length() > ((long) MAX_IMAGE_BYTES + 2) / 3 * 4) throw new IllegalArgumentException("Encoded design image exceeds its byte budget.");
+			byte[] bytes = Base64.getDecoder().decode(encodedInput);
 			if (bytes.length > MAX_IMAGE_BYTES) {
 				throw new IllegalArgumentException("Image " + name + " exceeds " + MAX_IMAGE_BYTES + " bytes before resizing.");
 			}
 
-			BufferedImage source = ImageIO.read(new ByteArrayInputStream(bytes));
+			BufferedImage source = decodeBoundedImage(bytes);
 			if (source == null) {
 				throw new IllegalArgumentException("Image " + name + " could not be decoded.");
 			}
@@ -422,6 +425,22 @@ public final class DesignDocumentStore {
 			index++;
 		}
 		return new ImageWriteResult(images, links, warnings);
+	}
+
+	/** Inspect dimensions before allocating image pixels, including compressed-image bombs. */
+	static BufferedImage decodeBoundedImage(byte[] bytes) throws IOException {
+		try (var input = ImageIO.createImageInputStream(new ByteArrayInputStream(bytes))) {
+			var readers = ImageIO.getImageReaders(input);
+			if (!readers.hasNext()) throw new IOException("Unsupported design image format.");
+			var reader = readers.next();
+			try {
+				reader.setInput(input, true, true);
+				int width = reader.getWidth(0), height = reader.getHeight(0);
+				if (width < 1 || height < 1 || width > 8192 || height > 8192 || (long) width * height > MAX_DECODED_PIXELS)
+					throw new IOException("Decoded design image exceeds its pixel budget.");
+				return reader.read(0);
+			} finally { reader.dispose(); }
+		}
 	}
 
 	private static Path uniqueImagePath(Path imageDir, String name) {

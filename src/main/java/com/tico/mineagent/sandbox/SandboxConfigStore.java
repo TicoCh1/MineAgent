@@ -58,20 +58,24 @@ public final class SandboxConfigStore {
 		Path projectPath = projectPath(player, sandbox);
 		if (Files.isRegularFile(projectPath)) {
 			JsonObject config = readConfig(projectPath, "project", sandbox.activeProjectId());
-			applyToSession(sandbox, config);
-			return result("project", projectPath, config, true);
+			if (dimensionCompatible(player.level().dimension().location().toString(), config)) {
+				applyToSession(sandbox, config);
+				return result("project", projectPath, config, true);
+			}
 		}
 
 		Path globalPath = globalPath(player);
 		if (Files.isRegularFile(globalPath)) {
 			JsonObject config = readConfig(globalPath, "global", "");
-			applyToSession(sandbox, config);
-			return result("global", globalPath, config, true);
+			if (dimensionCompatible(player.level().dimension().location().toString(), config)) {
+				applyToSession(sandbox, config);
+				return result("global", globalPath, config, true);
+			}
 		}
 
 		JsonObject object = new JsonObject();
 		object.addProperty("applied", false);
-		object.addProperty("reason", "No project or global MineAgent sandbox config exists.");
+		object.addProperty("reason", "No project or global MineAgent sandbox config matches this dimension. Legacy configs without a dimension apply only in the overworld; save a sandbox in this dimension before reusing it.");
 		object.add("active_session", sessionJson(sandbox));
 		return object;
 	}
@@ -97,6 +101,7 @@ public final class SandboxConfigStore {
 		object.addProperty("scope", scope);
 		object.addProperty("player", player.getName().getString());
 		object.addProperty("player_uuid", player.getUUID().toString());
+		object.addProperty("dimension", player.level().dimension().location().toString());
 		object.addProperty("project_id", projectId == null ? "" : projectId);
 		boolean full = (permissionMode == null ? sandbox.permissionMode() : permissionMode) == SandboxPermissionMode.FULL;
 		boolean complete = !full && min != null && max != null;
@@ -104,6 +109,11 @@ public final class SandboxConfigStore {
 		if (complete) { object.add("min", posJson(min)); object.add("max", posJson(max)); }
 		object.addProperty("permission_mode", permissionMode == null ? sandbox.permissionMode().id() : permissionMode.id());
 		return object;
+	}
+
+	private static boolean dimensionCompatible(String currentDimension, JsonObject config) {
+		String stored = config.has("dimension") ? config.get("dimension").getAsString() : "minecraft:overworld";
+		return currentDimension.equals(stored);
 	}
 
 	private static JsonObject readConfig(Path path, String scope, String projectId) throws IOException {

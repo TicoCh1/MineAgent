@@ -19,15 +19,15 @@ public record AgentUiConfigurePayload(String providerId, String model, String ap
 	}
 
 	private static void write(RegistryFriendlyByteBuf buffer, AgentUiConfigurePayload payload) {
-		buffer.writeUtf(payload.providerId(), MAX_TEXT_LENGTH);
-		buffer.writeUtf(payload.model(), MAX_TEXT_LENGTH);
+		buffer.writeUtf(payload.providerId(), 16);
+		buffer.writeUtf(payload.model(), 256);
 		buffer.writeUtf(payload.apiKey(), MAX_TEXT_LENGTH);
 	}
 
 	private static AgentUiConfigurePayload read(RegistryFriendlyByteBuf buffer) {
 		return new AgentUiConfigurePayload(
-				buffer.readUtf(MAX_TEXT_LENGTH),
-				buffer.readUtf(MAX_TEXT_LENGTH),
+				buffer.readUtf(16),
+				buffer.readUtf(256),
 				buffer.readUtf(MAX_TEXT_LENGTH));
 	}
 }

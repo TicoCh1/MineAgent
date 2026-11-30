@@ -22,6 +22,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 import net.minecraft.commands.CommandBuildContext;
 import net.minecraft.server.MinecraftServer;
@@ -39,6 +42,7 @@ import com.tico.mineagent.agent.AgentToolMetadata;
 import com.tico.mineagent.agent.AgentToolResult;
 import com.tico.mineagent.sandbox.SandboxSession;
 import com.tico.mineagent.sandbox.SandboxSessions;
+import com.tico.mineagent.permission.MineAgentPermissions;
 
 public final class MineAgentMcpServer {
 	private static final MineAgentMcpServer INSTANCE = new MineAgentMcpServer();
@@ -49,7 +53,7 @@ public final class MineAgentMcpServer {
 
 	private HttpServer httpServer;
 	private ExecutorService httpExecutor;
-	private volatile ActiveSession activeSession;
+	private final McpSessionTokens<ActiveSession> sessions = new McpSessionTokens<>();
 	private int port = DEFAULT_PORT;
 
 	private MineAgentMcpServer() {
@@ -60,24 +64,18 @@ public final class MineAgentMcpServer {
 	}
 
 	public synchronized StartResult start(ServerPlayer player, CommandBuildContext registryAccess, int requestedPort) {
+		MineAgentPermissions.requireHost(player);
 		int resolvedPort = requestedPort <= 0 ? DEFAULT_PORT : requestedPort;
 		MinecraftServer server = ((ServerLevel) player.level()).getServer();
-		activeSession = new ActiveSession(server, player.getUUID(), registryAccess, MineAgentMcpRegistry.create(registryAccess));
-		AgentHostModes.set(player, AgentHostMode.EXTERNAL);
-
-		if (httpServer != null && port == resolvedPort) {
-			return new StartResult(true, "MineAgent MCP server already running for " + player.getName().getString() + " at " + url(resolvedPort) + ".", resolvedPort, url(resolvedPort));
-		}
-		if (httpServer != null) {
-			stop();
-			activeSession = new ActiveSession(server, player.getUUID(), registryAccess, MineAgentMcpRegistry.create(registryAccess));
-			AgentHostModes.set(player, AgentHostMode.EXTERNAL);
-		}
+		if (AgentRuntime.instance().isRunning(player)) return new StartResult(false, "Stop your built-in agent before starting external MCP.", port, "");
+		if (httpServer != null && port != resolvedPort) return new StartResult(false, "MCP listener is already on port " + port + "; use that port so other players' sessions stay active.", port, "");
+		if (sessions.size() >= 32 && sessions.forOwner(player.getUUID()) == null) return new StartResult(false, "MCP player session limit reached (32).", port, "");
+		if (httpServer != null) return issueSession(player, server, registryAccess);
 
 		try {
 			httpServer = HttpServer.create(new InetSocketAddress("127.0.0.1", resolvedPort), 0);
 			httpServer.createContext(ENDPOINT, this::handle);
-			httpExecutor = Executors.newCachedThreadPool(runnable -> {
+			httpExecutor = new ThreadPoolExecutor(2, 8, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(32), runnable -> {
 				Thread thread = new Thread(runnable, "MineAgent MCP HTTP");
 				thread.setDaemon(true);
 				return thread;
@@ -86,7 +84,7 @@ public final class MineAgentMcpServer {
 			httpServer.start();
 			port = resolvedPort;
 			MineAgent.LOGGER.info("MineAgent MCP server started at {}", url(resolvedPort));
-			return new StartResult(true, "MineAgent MCP server started for " + player.getName().getString() + " at " + url(resolvedPort) + ".", resolvedPort, url(resolvedPort));
+			return issueSession(player, server, registryAccess);
 		} catch (IOException exception) {
 			httpServer = null;
 			if (httpExecutor != null) {
@@ -95,6 +93,30 @@ public final class MineAgentMcpServer {
 			}
 			return new StartResult(false, "MineAgent MCP server failed to start on 127.0.0.1:" + resolvedPort + ": " + exception.getMessage(), resolvedPort, url(resolvedPort));
 		}
+	}
+
+	private StartResult issueSession(ServerPlayer player, MinecraftServer server, CommandBuildContext registryAccess) {
+		var current = sessions.forOwner(player.getUUID());
+		if (current != null && current.value().server() == server && current.value().dimension.equals(player.level().dimension().location().toString())) {
+			AgentHostModes.set(player, AgentHostMode.EXTERNAL);
+			return new StartResult(true, "Your MineAgent MCP session is already running; capture cadence is retained.", port, url(port) + "?token=" + current.token());
+		}
+		var session = sessions.issue(player.getUUID(), new ActiveSession(server, player.getUUID(), registryAccess, MineAgentMcpRegistry.create(registryAccess), player.level().dimension().location().toString()));
+		AgentHostModes.set(player, AgentHostMode.EXTERNAL);
+		String privateUrl = url(port) + "?token=" + session.token();
+		return new StartResult(true, "MineAgent MCP session ready for " + player.getName().getString() + ". The private URL is a bearer credential.", port, privateUrl);
+	}
+
+	/** Revokes only this player's capability. Other players retain their listener and route. */
+	public synchronized void stop(ServerPlayer player) {
+		AgentRuntime.instance().stop(player);
+		disconnect(player.getUUID());
+		AgentHostModes.set(player, AgentHostMode.INTERNAL);
+	}
+
+	public synchronized void disconnect(UUID playerId) {
+		sessions.revoke(playerId);
+		if (sessions.size() == 0) stop();
 	}
 
 	public synchronized void stop() {
@@ -106,38 +128,46 @@ public final class MineAgentMcpServer {
 			httpExecutor.shutdownNow();
 			httpExecutor = null;
 		}
-		activeSession = null;
+		sessions.clear();
 	}
 
 	public synchronized String status() {
 		if (httpServer == null) {
 			return "external MCP server stopped";
 		}
-		String target = "no active player";
-		ActiveSession session = activeSession;
-		if (session != null) {
-			ServerPlayer player = session.server().getPlayerList().getPlayer(session.playerId());
-			target = player == null ? session.playerId().toString() + " offline" : player.getName().getString();
-		}
-		return "external MCP server running at " + url(port) + " for " + target;
+		return "external MCP server running at " + url(port) + " with " + sessions.size() + " player session(s)";
+	}
+
+	public synchronized String status(ServerPlayer player) {
+		var session = sessions.forOwner(player.getUUID());
+		return session == null ? "external MCP session stopped for you" : "external MCP session running at " + url(port) + "?token=" + session.token();
 	}
 
 	private void handle(HttpExchange exchange) throws IOException {
+		try { handleRequest(exchange); }
+		finally { exchange.close(); }
+	}
+
+	private void handleRequest(HttpExchange exchange) throws IOException {
 		Headers headers = exchange.getResponseHeaders();
-		headers.add("Access-Control-Allow-Origin", "http://localhost");
+		headers.add("Cache-Control", "no-store");
 		headers.add("MCP-Protocol-Version", DEFAULT_PROTOCOL_VERSION);
-		if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
-			headers.add("Access-Control-Allow-Methods", "POST, OPTIONS");
-			headers.add("Access-Control-Allow-Headers", "content-type, mcp-protocol-version");
-			exchange.sendResponseHeaders(204, -1);
+		if (!ENDPOINT.equals(exchange.getRequestURI().getPath())
+				|| !McpHttpSecurity.allowsHostAndOrigin(exchange.getRequestHeaders().getFirst("Host"), exchange.getRequestHeaders().getFirst("Origin"), port)) {
+			writePlain(exchange, 403, "Untrusted MCP host or origin.");
 			return;
 		}
+		String token = McpHttpSecurity.token(exchange.getRequestHeaders().getFirst("Authorization"), exchange.getRequestURI().getRawQuery());
+		var capability = token == null ? null : sessions.resolve(token);
+		if (capability == null) { writePlain(exchange, 401, "A current player MCP bearer token is required."); return; }
 		if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
 			writePlain(exchange, 405, "MineAgent MCP endpoint accepts JSON-RPC POST requests at " + ENDPOINT + ".");
 			return;
 		}
 
-		String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+		String body;
+		try { body = new String(McpHttpSecurity.readBody(exchange.getRequestBody()), StandardCharsets.UTF_8); }
+		catch (IOException exception) { writePlain(exchange, 413, "MCP request body exceeds 8 MiB."); return; }
 		JsonElement parsed;
 		try {
 			parsed = JsonParser.parseString(body);
@@ -146,7 +176,13 @@ public final class MineAgentMcpServer {
 			return;
 		}
 
-		JsonElement response = parsed.isJsonArray() ? handleBatch(parsed.getAsJsonArray()) : handleOne(parsed);
+		JsonElement response;
+		ActiveSession session = capability.value();
+		if (!session.requestLock.tryLock()) { writePlain(exchange, 409, "A request is already executing for this player; retry after it completes."); return; }
+		try {
+			if (!sessions.active(capability)) { writePlain(exchange, 401, "MCP session was revoked."); return; }
+			response = parsed.isJsonArray() ? handleBatch(session, parsed.getAsJsonArray()) : handleOne(session, parsed);
+		} finally { session.requestLock.unlock(); }
 		if (response == null || response.isJsonNull()) {
 			exchange.sendResponseHeaders(202, -1);
 			return;
@@ -154,10 +190,24 @@ public final class MineAgentMcpServer {
 		writeJson(exchange, 200, response);
 	}
 
-	private JsonElement handleBatch(JsonArray requests) {
+	private JsonElement handleBatch(ActiveSession session, JsonArray requests) {
+		if (requests.isEmpty() || requests.size() > 64) return error(null, -32600, "MCP extension batches must contain 1-64 requests.");
+		String policyError = batchPolicyError(session, requests);
+		if (policyError != null) return error(null, -32602, policyError);
 		JsonArray responses = new JsonArray();
+		boolean failed = false;
 		for (JsonElement item : requests) {
-			JsonElement response = handleOne(item);
+			JsonElement response;
+			if (failed && isNonQueryToolRequest(session, item)) {
+				JsonObject request = item.getAsJsonObject();
+				response = request.has("id") ? error(request.get("id"), -32000, "Skipped after an earlier non-query failure in this batch.") : JsonNull.INSTANCE;
+			} else {
+				response = handleOne(session, item);
+				if (isNonQueryToolRequest(session, item) && response != null && response.isJsonObject()) {
+					JsonObject object = response.getAsJsonObject();
+					failed = object.has("error") || (object.has("result") && object.getAsJsonObject("result").has("isError") && object.getAsJsonObject("result").get("isError").getAsBoolean());
+				}
+			}
 			if (response != null && !response.isJsonNull()) {
 				responses.add(response);
 			}
@@ -165,7 +215,36 @@ public final class MineAgentMcpServer {
 		return responses.isEmpty() ? JsonNull.INSTANCE : responses;
 	}
 
-	private JsonElement handleOne(JsonElement requestElement) {
+	private static String batchPolicyError(ActiveSession session, JsonArray requests) {
+		java.util.List<String> names = new java.util.ArrayList<>();
+		for (JsonElement element : requests) {
+			if (!element.isJsonObject()) return "Every batch entry must be a JSON-RPC request.";
+			JsonObject request = element.getAsJsonObject();
+			if (!request.has("method") || !request.get("method").isJsonPrimitive()) return "Every batch entry requires a method.";
+			if (!"tools/call".equals(request.get("method").getAsString())) continue;
+			if (!request.has("id")) return "Tool calls require request IDs; notifications may not edit the world.";
+			if (!request.has("params") || !request.get("params").isJsonObject()) return "Tool call parameters must be an object.";
+			JsonObject params = request.getAsJsonObject("params");
+			if (!params.has("name") || !params.get("name").isJsonPrimitive()) return "Tool calls require a name.";
+			String name = params.get("name").getAsString();
+			if (!session.registry().toolsByName().containsKey(name)) return "Unknown MineAgent tool: " + name;
+			names.add(name);
+		}
+		return McpBatchPolicy.validate(names, session.operationsSinceCapture);
+	}
+
+	private static boolean isNonQueryToolRequest(ActiveSession session, JsonElement element) {
+		if (!element.isJsonObject()) return false;
+		JsonObject request = element.getAsJsonObject();
+		if (!request.has("method") || !request.get("method").isJsonPrimitive() || !"tools/call".equals(request.get("method").getAsString())) return false;
+		if (!request.has("params") || !request.get("params").isJsonObject()) return false;
+		JsonObject params = request.getAsJsonObject("params");
+		if (!params.has("name") || !params.get("name").isJsonPrimitive()) return false;
+		AgentTool tool = session.registry().toolsByName().get(params.get("name").getAsString());
+		return tool == null || !tool.metadata().queryTool();
+	}
+
+	private JsonElement handleOne(ActiveSession session, JsonElement requestElement) {
 		if (requestElement == null || !requestElement.isJsonObject()) {
 			return error(null, -32600, "Invalid request.");
 		}
@@ -175,14 +254,16 @@ public final class MineAgentMcpServer {
 		JsonObject params = request.has("params") && request.get("params").isJsonObject() ? request.getAsJsonObject("params") : new JsonObject();
 		boolean notification = id == null || id.isJsonNull();
 		try {
+			if (!"2.0".equals(request.has("jsonrpc") ? request.get("jsonrpc").getAsString() : "")) throw new JsonRpcException(-32600, "JSON-RPC version must be 2.0.");
+			if (notification && ("tools/call".equals(method) || "resources/read".equals(method))) throw new JsonRpcException(-32600, "Tool/resource calls require a request ID.");
 			JsonObject result = switch (method) {
 				case "initialize" -> initialize(params);
 				case "ping" -> new JsonObject();
-				case "tools/list" -> toolsList();
-				case "tools/call" -> toolsCall(params);
-				case "resources/list" -> resourcesList();
+				case "tools/list" -> toolsList(session);
+				case "tools/call" -> toolsCall(session, params);
+				case "resources/list" -> resourcesList(session);
 				case "resources/templates/list" -> resourceTemplatesList();
-				case "resources/read" -> resourcesRead(params);
+				case "resources/read" -> resourcesRead(session, params);
 				case "notifications/initialized", "notifications/cancelled" -> null;
 				default -> throw new JsonRpcException(-32601, "Method not found: " + method);
 			};
@@ -223,12 +304,13 @@ public final class MineAgentMcpServer {
 		serverInfo.addProperty("name", "mineagent");
 		serverInfo.addProperty("version", "1.0.0");
 		result.add("serverInfo", serverInfo);
-		result.addProperty("instructions", "MineAgent exposes Minecraft building tools plus small read-only resources. Read sandbox://current for the selected permission mode: full requires no selection and has no sandbox or spatial edit boundary; other modes enforce sandbox bounds. World limits and work budgets still apply. Project/design resources are scoped to the active target player's UUID; hosts should read projects://index and select an active project before design work. Use mineagent_block_palette_query for palette search. mineagent_orthographic_capture returns one parallel/axonometric image using explicit target, yaw_degrees, pitch_degrees, view_height, width and height, independent of sandbox bounds. mineagent_depth_capture adds GPU depth PNG/PFM/calibration; virtual and parallel cameras also accept include_depth. mineagent_section_capture uses an independent camera, bounded read region and cutting plane, without world edits. Choose viewpoints freely; no fixed startup images or eight-view set is generated. The built-in MineAgent host enforces screenshot cadence; external MCP hosts can call capture tools but cadence is not enforced yet.");
+		result.addProperty("instructions", "MineAgent exposes Minecraft building tools plus small read-only resources. Read sandbox://current for the selected permission mode: full requires no selection and has no sandbox or spatial edit boundary; other modes enforce sandbox bounds. World limits and work budgets still apply. Project/design resources are scoped to the active target player's UUID; hosts should read projects://index and select an active project before design work. Use mineagent_block_palette_query for palette search. mineagent_orthographic_capture returns one parallel/axonometric image using explicit target, yaw_degrees, pitch_degrees, view_height, width and height, independent of sandbox bounds. mineagent_depth_capture adds GPU depth PNG/PFM/calibration; virtual and parallel cameras also accept include_depth. mineagent_section_capture uses an independent camera, bounded read region and cutting plane, without world edits. Choose viewpoints freely; no fixed startup images or eight-view set is generated. All calls execute sequentially for the authenticated player. MCP array batches are a legacy bounded extension: at most 16 counted operations and 16 queries, with a capture after every group of 1-4 operations and before batch end. Separate tools/call requests carry capture debt and block the fifth counted operation until a successful capture; finish each operation group with a capture. A failed edit can leave undoable partial changes and still incurs capture debt. A concurrent request for the same player returns HTTP 409.");
+		result.addProperty("instructions", result.get("instructions").getAsString() + " " + com.tico.mineagent.agent.AgentModelingGuide.MCP_SUMMARY);
 		return result;
 	}
 
-	private JsonObject toolsList() {
-		MineAgentMcpRegistry registry = registry();
+	private JsonObject toolsList(ActiveSession session) {
+		MineAgentMcpRegistry registry = session.registry();
 		JsonObject result = new JsonObject();
 		JsonArray tools = new JsonArray();
 		for (AgentTool tool : registry.tools()) {
@@ -251,9 +333,12 @@ public final class MineAgentMcpServer {
 		return result;
 	}
 
-	private JsonObject toolsCall(JsonObject params) {
-		ActiveSession session = requireSession();
+	private JsonObject toolsCall(ActiveSession session, JsonObject params) {
+		if (!active(session)) throw new JsonRpcException(-32002, "MCP session was revoked.");
 		String name = requireString(params, "name");
+		AgentToolMetadata metadata = AgentToolMetadata.forName(name);
+		if (metadata.countedOperation() && session.operationsSinceCapture >= 4) throw new JsonRpcException(-32602, "A successful capture is required before the next counted operation (maximum 4 per capture).");
+		if (com.tico.mineagent.agent.python.PythonTools.EXECUTE.equals(name) && session.operationsSinceCapture > 0) throw new JsonRpcException(-32602, "Capture pending edits before executing a Python plan.");
 		JsonObject arguments = params.has("arguments") && params.get("arguments").isJsonObject()
 				? params.getAsJsonObject("arguments")
 				: new JsonObject();
@@ -263,7 +348,11 @@ public final class MineAgentMcpServer {
 				session.registryAccess(),
 				session.registry().toolsByName(),
 				name,
-				arguments);
+				arguments, () -> !active(session), session.dimension);
+		if (metadata.captureTool() && result.ok()) session.operationsSinceCapture = 0;
+		else if (com.tico.mineagent.agent.python.PythonTools.EXECUTE.equals(name))
+			session.operationsSinceCapture = McpCaptureDebt.afterPython(session.operationsSinceCapture, arguments, result.ok(), result.content());
+		else if (metadata.countedOperation()) session.operationsSinceCapture++;
 
 		JsonObject response = new JsonObject();
 		response.addProperty("isError", !result.ok());
@@ -282,8 +371,8 @@ public final class MineAgentMcpServer {
 		return response;
 	}
 
-	private JsonObject resourcesList() {
-		MineAgentMcpRegistry registry = registry();
+	private JsonObject resourcesList(ActiveSession session) {
+		MineAgentMcpRegistry registry = session.registry();
 		JsonObject result = new JsonObject();
 		JsonArray resources = new JsonArray();
 		for (MineAgentMcpResource resource : registry.resources()) {
@@ -316,13 +405,13 @@ public final class MineAgentMcpServer {
 		return result;
 	}
 
-	private JsonObject resourcesRead(JsonObject params) throws Exception {
+	private JsonObject resourcesRead(ActiveSession session, JsonObject params) throws Exception {
 		String uri = requireString(params, "uri");
-		MineAgentMcpResource resource = resourceByUri(uri);
+		MineAgentMcpResource resource = resourceByUri(session, uri);
 		if (resource == null) {
 			throw new JsonRpcException(-32602, "Unknown MineAgent resource URI: " + uri);
 		}
-		JsonObject data = readResourceOnServerThread(resource);
+		JsonObject data = readResourceOnServerThread(session, resource);
 		JsonObject result = new JsonObject();
 		JsonArray contents = new JsonArray();
 		JsonObject content = new JsonObject();
@@ -334,16 +423,19 @@ public final class MineAgentMcpServer {
 		return result;
 	}
 
-	private JsonObject readResourceOnServerThread(MineAgentMcpResource resource) throws Exception {
-		ActiveSession session = requireSession();
+	private JsonObject readResourceOnServerThread(ActiveSession session, MineAgentMcpResource resource) throws Exception {
 		CompletableFuture<JsonObject> future = new CompletableFuture<>();
-		ServerTasks.dispatch(session.server(), future, () -> activeSession != session, () -> {
+		ServerTasks.dispatch(session.server(), future, () -> !active(session), () -> {
 			try {
 				ServerPlayer player = session.server().getPlayerList().getPlayer(session.playerId());
 				if (player == null) {
 					future.completeExceptionally(new IllegalStateException("MineAgent MCP target player is no longer online."));
 					return;
 				}
+				MineAgentPermissions.requireBuild(player);
+				MineAgentPermissions.requireHost(player);
+				if (AgentHostModes.get(player) != AgentHostMode.EXTERNAL || !active(session)) throw new IllegalStateException("MCP player route was revoked or switched to the built-in host.");
+				if (!session.dimension.equals(player.level().dimension().location().toString())) throw new IllegalStateException("MCP session belongs to another dimension; start a new MCP session here.");
 				SandboxSession sandbox = SandboxSessions.get(player);
 				future.complete(resource.reader().read(new MineAgentMcpContext(player, sandbox, session.registryAccess())));
 			} catch (Exception exception) {
@@ -357,13 +449,8 @@ public final class MineAgentMcpServer {
 		}
 	}
 
-	private MineAgentMcpRegistry registry() {
-		ActiveSession session = requireSession();
-		return session.registry();
-	}
-
-	private MineAgentMcpResource resourceByUri(String uri) {
-		for (MineAgentMcpResource resource : registry().resources()) {
+	private MineAgentMcpResource resourceByUri(ActiveSession session, String uri) {
+		for (MineAgentMcpResource resource : session.registry().resources()) {
 			if (resource.uri().equals(uri)) {
 				return resource;
 			}
@@ -381,16 +468,14 @@ public final class MineAgentMcpServer {
 		return object;
 	}
 
-	private synchronized ActiveSession requireSession() {
-		if (activeSession == null) {
-			throw new JsonRpcException(-32002, "MineAgent MCP server has no active player session. Run //mineagent agent mcp start in game first.");
-		}
-		return activeSession;
+	private boolean active(ActiveSession session) {
+		var current = sessions.forOwner(session.playerId());
+		return current != null && current.value() == session;
 	}
 
 	private static JsonObject imageContent(AgentImageAttachment image) {
 		try {
-			if (!Files.isRegularFile(image.path())) {
+			if (!com.tico.mineagent.network.CaptureResultSecurity.isTrustedImage(image.path())) {
 				return null;
 			}
 			JsonObject object = new JsonObject();
@@ -463,7 +548,22 @@ public final class MineAgentMcpServer {
 	public record StartResult(boolean ok, String message, int port, String url) {
 	}
 
-	private record ActiveSession(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess, MineAgentMcpRegistry registry) {
+	private static final class ActiveSession {
+		final MinecraftServer server;
+		final UUID playerId;
+		final CommandBuildContext registryAccess;
+		final MineAgentMcpRegistry registry;
+		final String dimension;
+		final java.util.concurrent.locks.ReentrantLock requestLock = new java.util.concurrent.locks.ReentrantLock();
+		int operationsSinceCapture;
+		ActiveSession(MinecraftServer server, UUID playerId, CommandBuildContext registryAccess, MineAgentMcpRegistry registry, String dimension) {
+			this.server = server; this.playerId = playerId; this.registryAccess = registryAccess; this.registry = registry;
+			this.dimension = dimension;
+		}
+		MinecraftServer server() { return server; }
+		UUID playerId() { return playerId; }
+		CommandBuildContext registryAccess() { return registryAccess; }
+		MineAgentMcpRegistry registry() { return registry; }
 	}
 
 	private static final class JsonRpcException extends RuntimeException {

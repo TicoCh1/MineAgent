@@ -4,12 +4,21 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.function.UnaryOperator;
+import java.util.concurrent.CompletableFuture;
 
 import net.minecraft.commands.arguments.blocks.BlockInput;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.Mirror;
@@ -25,9 +34,212 @@ import com.tico.mineagent.history.AgentBlockSnapshot;
 import com.tico.mineagent.history.AgentEditRecord;
 import com.tico.mineagent.mask.AgentMask;
 import com.tico.mineagent.sandbox.SandboxSession;
+import com.tico.mineagent.scheduler.BlockBoxCursor;
+import com.tico.mineagent.scheduler.ServerEditScheduler;
+import com.tico.mineagent.scheduler.TickWorkQueue;
 
 public final class AgentEditService {
 	private AgentEditService() {
+	}
+
+	public static CompletableFuture<GeometryEditResult> replaceAsync(ServerPlayer owner, ServerLevel level, SandboxSession sandbox,
+			AgentMask sourceMask, BlockInput target, BlockPos first, BlockPos second, List<String> warnings) {
+		EditRegionLimiter.ClippedBox region = EditRegionLimiter.clipBox(level, sandbox, min(first, second), max(first, second), warnings, "replace");
+		return ServerEditScheduler.submit(owner, level, sandbox, () -> new TickWorkQueue.Work<>() {
+			final EditStats stats = new EditStats(level, sandbox, "replace", warnings);
+			final Iterator<BlockPos> positions = cursor(region);
+			{ stats.addPreSkipped(region.skippedOutsideSandbox(), region.skippedOutsideWorld()); }
+			public boolean step() {
+				if (!positions.hasNext()) return stats.reconcileStep();
+				BlockPos pos = positions.next(); ServerEditScheduler.requireLoaded(level, pos); stats.addCandidate();
+				if (sourceMask != null && !sourceMask.test(level, pos)) stats.addSkippedByMask(1L);
+				else stats.placeBlockInput(pos, target);
+				return false;
+			}
+			public GeometryEditResult finish() { return stats.result(); }
+			public void abort(Throwable cause) { stats.result(); }
+		});
+	}
+
+	public static CompletableFuture<AgentCopyResult> copyAsync(ServerPlayer owner, ServerLevel level, SandboxSession sandbox,
+			AgentMask sourceMask, BlockPos first, BlockPos second, BlockPos reference, List<String> warnings) {
+		BlockPos min = min(first, second), max = max(first, second);
+		EditRegionLimiter.ClippedBox region = EditRegionLimiter.clipBox(level, sandbox, min, max, warnings, "copy");
+		return ServerEditScheduler.submit(owner, level, sandbox, () -> new TickWorkQueue.Work<>() {
+			final CopyStats stats = new CopyStats(warnings);
+			final Iterator<BlockPos> positions = cursor(region);
+			final List<AgentClipboard.Entry> entries = new ArrayList<>();
+			{ stats.addPreSkipped(region.skippedOutsideSandbox(), region.skippedOutsideWorld()); }
+			public boolean step() {
+				if (!positions.hasNext()) return true;
+				BlockPos pos = positions.next(); ServerEditScheduler.requireLoaded(level, pos); stats.addCandidate();
+				if (sourceMask != null && !sourceMask.test(level, pos)) stats.addSkippedByMask(1L);
+				else { entries.add(snapshot(level, pos, reference)); stats.copied++; }
+				return false;
+			}
+			public AgentCopyResult finish() { return stats.result(new AgentClipboard(min, max, reference, entries)); }
+		});
+	}
+
+	public static CompletableFuture<GeometryEditResult> pasteAsync(ServerPlayer owner, ServerLevel level, SandboxSession sandbox,
+			AgentClipboard clipboard, AgentMask targetMask, BlockPos reference, boolean ignoreAir, List<String> warnings) {
+		EditRegionLimiter.requireBudget("paste", clipboard.entries().size());
+		EditRegionLimiter.Box targetBounds = pasteBounds(clipboard, reference, ignoreAir);
+		if (targetBounds != null) EditRegionLimiter.ensureSandboxCanContain(level, sandbox, targetBounds.min(), targetBounds.max(), warnings, "paste target");
+		return ServerEditScheduler.submit(owner, level, sandbox, () -> new TickWorkQueue.Work<>() {
+			final EditStats stats = new EditStats(level, sandbox, "paste", warnings);
+			final Iterator<AgentClipboard.Entry> entries = clipboard.entries().iterator();
+			public boolean step() {
+				if (!entries.hasNext()) return stats.reconcileStep();
+				AgentClipboard.Entry entry = entries.next(); stats.addCandidate();
+				if (ignoreAir && entry.state().isAir()) { stats.addSkippedByMask(1L); return false; }
+				long x = (long) reference.getX() + entry.dx(), y = (long) reference.getY() + entry.dy(), z = (long) reference.getZ() + entry.dz();
+				if (!insideSandbox(sandbox, x, y, z)) stats.addSkippedOutsideSandbox(1L);
+				else if (!insideWorld(level, x, y, z)) stats.addSkippedOutsideWorld(1L);
+				else {
+					BlockPos target = blockPos(x, y, z); ServerEditScheduler.requireLoaded(level, target);
+					if (targetMask != null && !targetMask.test(level, target)) stats.addSkippedByMask(1L);
+					else stats.placeSnapshot(target, entry);
+				}
+				return false;
+			}
+			public GeometryEditResult finish() { return stats.result(); }
+			public void abort(Throwable cause) { stats.result(); }
+		});
+	}
+
+	private static Iterator<BlockPos> cursor(EditRegionLimiter.ClippedBox region) {
+		return region.hasBlocks() ? new BlockBoxCursor(region.min(), region.max()) : java.util.Collections.emptyIterator();
+	}
+
+	public static CompletableFuture<GeometryEditResult> moveAsync(ServerPlayer owner, ServerLevel level, SandboxSession sandbox,
+			AgentMask sourceMask, BlockPos first, BlockPos second, BlockPos fromReference, BlockPos toReference, boolean ignoreAir, List<String> warnings) {
+		BlockPos min = min(first, second), max = max(first, second);
+		long dx = (long) toReference.getX() - fromReference.getX(), dy = (long) toReference.getY() - fromReference.getY(), dz = (long) toReference.getZ() - fromReference.getZ();
+		if (dx == 0 && dy == 0 && dz == 0) throw new IllegalArgumentException("Move delta is zero; from_reference and to_reference must differ.");
+		EditRegionLimiter.Box bounds = unionBox(new EditRegionLimiter.Box(min, max), offsetBox(min, max, dx, dy, dz));
+		EditRegionLimiter.ensureSandboxCanContain(level, sandbox, bounds.min(), bounds.max(), warnings, "move");
+		return transformAsync(owner, level, sandbox, sourceMask, ignoreAir, min, max,
+				pos -> new BlockPos(blockCoordinate((long) pos.getX() + dx), blockCoordinate((long) pos.getY() + dy), blockCoordinate((long) pos.getZ() + dz)),
+				UnaryOperator.identity(), warnings, "move");
+	}
+
+	public static CompletableFuture<GeometryEditResult> rotateAsync(ServerPlayer owner, ServerLevel level, SandboxSession sandbox,
+			BlockPos first, BlockPos second, BlockPos reference, int degrees, List<String> warnings) {
+		Rotation rotation = rotationForDegrees(degrees); int normalized = normalizeDegrees(degrees);
+		BlockPos min = min(first, second), max = max(first, second);
+		BlockTransform transform = pos -> rotateY(pos, reference, normalized);
+		EditRegionLimiter.Box bounds = unionBox(new EditRegionLimiter.Box(min, max), transformedBounds(min, max, transform));
+		EditRegionLimiter.ensureSandboxCanContain(level, sandbox, bounds.min(), bounds.max(), warnings, "rotate");
+		return transformAsync(owner, level, sandbox, null, false, min, max, transform, entry -> transformSnapshot(entry, rotation), warnings, "rotate");
+	}
+
+	public static CompletableFuture<GeometryEditResult> flipAsync(ServerPlayer owner, ServerLevel level, SandboxSession sandbox,
+			BlockPos first, BlockPos second, BlockPos reference, MirrorPlane plane, List<String> warnings) {
+		BlockPos min = min(first, second), max = max(first, second);
+		BlockTransform transform = pos -> mirror(pos, reference, plane);
+		EditRegionLimiter.Box bounds = unionBox(new EditRegionLimiter.Box(min, max), transformedBounds(min, max, transform));
+		EditRegionLimiter.ensureSandboxCanContain(level, sandbox, bounds.min(), bounds.max(), warnings, "flip");
+		if (plane == MirrorPlane.XZ) warnings.add("Vertical xz-plane flip mirrors positions across Y; vanilla orientation metadata was left unchanged.");
+		Mirror blockMirror = blockMirrorForPlane(plane);
+		return transformAsync(owner, level, sandbox, null, false, min, max, transform, entry -> transformSnapshot(entry, blockMirror), warnings, "flip");
+	}
+
+	/** Read, clear and place phases each yield; source/target conflicts preserve other players' edits. */
+	private static CompletableFuture<GeometryEditResult> transformAsync(ServerPlayer owner, ServerLevel level, SandboxSession sandbox,
+			AgentMask sourceMask, boolean ignoreAir, BlockPos min, BlockPos max, BlockTransform transform,
+			UnaryOperator<AgentClipboard.Entry> stateTransform, List<String> warnings, String label) {
+		EditRegionLimiter.ClippedBox region = EditRegionLimiter.clipBox(level, sandbox, min, max, warnings, label + " source");
+		return ServerEditScheduler.submit(owner, level, sandbox, () -> new TickWorkQueue.Work<>() {
+			final EditStats stats = new EditStats(level, sandbox, label, warnings);
+			final Iterator<BlockPos> positions = cursor(region);
+			final List<TransformEntry> entries = new ArrayList<>();
+			final Map<BlockPos, AgentBlockSnapshot> sourceBefore = new HashMap<>();
+			final Map<BlockPos, AgentBlockSnapshot> targetExpected = new HashMap<>();
+			final Set<BlockPos> conflictedSources = new HashSet<>();
+			int phase, index, conflicts;
+			{ stats.addPreSkipped(region.skippedOutsideSandbox(), region.skippedOutsideWorld()); }
+			public boolean step() {
+				if (phase == 0) {
+					if (!positions.hasNext()) { phase = 1; return false; }
+					BlockPos pos = positions.next(); stats.addCandidate(); ServerEditScheduler.requireLoaded(level, pos);
+					if ((ignoreAir && level.getBlockState(pos).isAir()) || (sourceMask != null && !sourceMask.test(level, pos))) { stats.addSkippedByMask(1); return false; }
+					BlockPos target = transform.apply(pos);
+					if (!insideSandbox(sandbox, target.getX(), target.getY(), target.getZ())) { stats.addSkippedOutsideSandbox(1); return false; }
+					if (!insideWorld(level, target.getX(), target.getY(), target.getZ())) { stats.addSkippedOutsideWorld(1); return false; }
+					ServerEditScheduler.requireLoaded(level, target);
+					sourceBefore.put(pos, AgentBlockSnapshot.capture(level, pos));
+					targetExpected.put(target, AgentBlockSnapshot.capture(level, target));
+					entries.add(new TransformEntry(pos, target, stateTransform.apply(snapshot(level, pos, pos))));
+					return false;
+				}
+				if (index == entries.size()) { if (phase == 2) return stats.reconcileStep(); phase = 2; index = 0; return false; }
+				TransformEntry entry = entries.get(index++);
+				if (phase == 1) {
+					ServerEditScheduler.requireLoaded(level, entry.source());
+					if (!AgentBlockSnapshot.capture(level, entry.source()).sameBlockData(sourceBefore.get(entry.source()))) {
+						conflictedSources.add(entry.source()); conflicts++; stats.addSkippedByMask(1); return false;
+					}
+					stats.setState(entry.source(), Blocks.AIR.defaultBlockState());
+					if (targetExpected.containsKey(entry.source())) targetExpected.put(entry.source(), AgentBlockSnapshot.capture(level, entry.source()));
+				} else {
+					if (conflictedSources.contains(entry.source())) return false;
+					ServerEditScheduler.requireLoaded(level, entry.target());
+					if (conflictedSources.contains(entry.target()) || !AgentBlockSnapshot.capture(level, entry.target()).sameBlockData(targetExpected.get(entry.target()))) {
+						conflicts++; stats.addSkippedByMask(1); return false;
+					}
+					stats.placeSnapshot(entry.target(), entry.snapshot());
+				}
+				return false;
+			}
+			public GeometryEditResult finish() {
+				if (conflicts > 0) warnings.add(label + " retained " + conflicts + " source/target conflict(s) changed during the multi-tick operation. Inspect the result and undo before retrying if needed.");
+				return stats.result();
+			}
+			public void abort(Throwable cause) { stats.result(); }
+		});
+	}
+
+	public static CompletableFuture<GeometryEditResult> stackAsync(ServerPlayer owner, ServerLevel level, SandboxSession sandbox,
+			AgentMask sourceMask, AgentMask targetMask, BlockPos first, BlockPos second, Direction direction, int count, List<String> warnings) {
+		if (count < 1) throw new IllegalArgumentException("Stack count must be >= 1.");
+		BlockPos min = min(first, second), max = max(first, second);
+		EditRegionLimiter.Box bounds = unionBox(new EditRegionLimiter.Box(min, max), stackTargetBounds(min, max, direction, count));
+		EditRegionLimiter.ensureSandboxCanContain(level, sandbox, bounds.min(), bounds.max(), warnings, "stack");
+		EditRegionLimiter.ClippedBox region = EditRegionLimiter.clipBox(level, sandbox, min, max, warnings, "stack source");
+		EditRegionLimiter.requireBudget("stack", EditRegionLimiter.saturatedMultiply(region.volume(), count));
+		LongOffset offset = stackOffset(min, max, direction);
+		return ServerEditScheduler.submit(owner, level, sandbox, () -> new TickWorkQueue.Work<>() {
+			final EditStats stats = new EditStats(level, sandbox, "stack", warnings);
+			final Iterator<BlockPos> positions = cursor(region);
+			final List<StackEntry> entries = new ArrayList<>();
+			int index, repetition = 1;
+			boolean reading = true;
+			{ stats.addPreSkipped(EditRegionLimiter.saturatedMultiply(region.skippedOutsideSandbox(), count), EditRegionLimiter.saturatedMultiply(region.skippedOutsideWorld(), count)); }
+			public boolean step() {
+				if (reading) {
+					if (!positions.hasNext()) { reading = false; return false; }
+					BlockPos pos = positions.next(); stats.addCandidates(count); ServerEditScheduler.requireLoaded(level, pos);
+					if (sourceMask != null && !sourceMask.test(level, pos)) stats.addSkippedByMask(count);
+					else entries.add(new StackEntry(pos, snapshot(level, pos, pos)));
+					return false;
+				}
+				if (entries.isEmpty() || repetition > count) return stats.reconcileStep();
+				StackEntry entry = entries.get(index++);
+				long x = entry.source().getX() + offset.x() * repetition, y = entry.source().getY() + offset.y() * repetition, z = entry.source().getZ() + offset.z() * repetition;
+				if (index == entries.size()) { index = 0; repetition++; }
+				if (!insideSandbox(sandbox, x, y, z)) stats.addSkippedOutsideSandbox(1);
+				else if (!insideWorld(level, x, y, z)) stats.addSkippedOutsideWorld(1);
+				else {
+					BlockPos target = blockPos(x, y, z); ServerEditScheduler.requireLoaded(level, target);
+					if (targetMask != null && !targetMask.test(level, target)) stats.addSkippedByMask(1);
+					else stats.placeSnapshot(target, entry.snapshot());
+				}
+				return false;
+			}
+			public GeometryEditResult finish() { return stats.result(); }
+			public void abort(Throwable cause) { stats.result(); }
+		});
 	}
 
 	public static GeometryEditResult replace(ServerLevel level, SandboxSession sandbox, AgentMask sourceMask, BlockInput target, BlockPos first, BlockPos second, List<String> warnings) throws CommandSyntaxException {
@@ -589,6 +801,10 @@ public final class AgentEditService {
 		private final String label;
 		private final List<String> warnings;
 		private final List<AgentBlockChange> changes = new ArrayList<>();
+		private final Map<BlockPos, AgentBlockSnapshot> initial = new LinkedHashMap<>();
+		private final List<AgentBlockChange> settled = new ArrayList<>();
+		private Iterator<AgentBlockSnapshot> reconciliation;
+		private boolean historyRecorded;
 		private long candidates;
 		private int changed;
 		private int unchanged;
@@ -604,6 +820,8 @@ public final class AgentEditService {
 		private int maxZ;
 
 		private EditStats(ServerLevel level, SandboxSession sandbox, String label, List<String> warnings) {
+			if (!level.getServer().isSameThread()) throw new IllegalStateException("World edits require the server thread.");
+			ServerEditScheduler.requireSynchronousWriteAllowed(level, sandbox);
 			sandbox.requirePrototypeEditSlot(label);
 			this.level = level;
 			this.sandbox = sandbox;
@@ -614,8 +832,9 @@ public final class AgentEditService {
 		private GeometryEditResult result() {
 			BlockPos affectedMin = hasAffectedBounds ? new BlockPos(minX, minY, minZ) : BlockPos.ZERO;
 			BlockPos affectedMax = hasAffectedBounds ? new BlockPos(maxX, maxY, maxZ) : BlockPos.ZERO;
-			if (!changes.isEmpty()) {
-				sandbox.recordEdit(new AgentEditRecord(label, changes, affectedMin, affectedMax));
+			if (!historyRecorded && !changes.isEmpty()) {
+				sandbox.recordEdit(new AgentEditRecord(label, changes, affectedMin, affectedMax, level.dimension().location().toString()));
+				historyRecorded = true;
 			}
 			return new GeometryEditResult(candidates, changed, unchanged, skippedOutsideSandbox, skippedOutsideWorld, skippedByMask, hasAffectedBounds, affectedMin, affectedMax, List.copyOf(warnings));
 		}
@@ -647,43 +866,57 @@ public final class AgentEditService {
 		}
 
 		private void placeBlockInput(BlockPos pos, BlockInput block) {
-			include(pos);
-			AgentBlockSnapshot before = AgentBlockSnapshot.capture(level, pos);
-			if (block.place(level, pos, Block.UPDATE_ALL)) {
-				changed++;
-			} else {
-				unchanged++;
-			}
-			recordChange(before, AgentBlockSnapshot.capture(level, pos));
+			mutate(pos, () -> block.place(level, pos, Block.UPDATE_ALL));
 		}
 
 		private void setState(BlockPos pos, BlockState state) {
-			include(pos);
-			AgentBlockSnapshot before = AgentBlockSnapshot.capture(level, pos);
-			if (level.setBlock(pos, state, Block.UPDATE_ALL)) {
-				changed++;
-			} else {
-				unchanged++;
-			}
-			recordChange(before, AgentBlockSnapshot.capture(level, pos));
+			mutate(pos, () -> level.setBlock(pos, state, Block.UPDATE_ALL));
 		}
 
 		private void placeSnapshot(BlockPos pos, AgentClipboard.Entry entry) {
+			mutate(pos, () -> AgentEditService.placeSnapshot(level, pos, entry));
+		}
+
+		private void mutate(BlockPos pos, java.util.function.BooleanSupplier action) {
 			include(pos);
 			AgentBlockSnapshot before = AgentBlockSnapshot.capture(level, pos);
-			if (AgentEditService.placeSnapshot(level, pos, entry)) {
-				changed++;
-			} else {
-				unchanged++;
+			Throwable mutationFailure = null;
+			try {
+				if (action.getAsBoolean()) changed++; else unchanged++;
+			} catch (RuntimeException | Error exception) {
+				mutationFailure = exception;
+				throw exception;
+			} finally {
+				// A block/neighbor/NBT hook can fail after the block has changed. Preserve
+				// that final position in the partial undo record as well as earlier writes.
+				try { recordChange(before, AgentBlockSnapshot.capture(level, pos)); }
+				catch (RuntimeException | Error snapshotFailure) {
+					if (mutationFailure == null) throw snapshotFailure;
+					if (snapshotFailure != mutationFailure) mutationFailure.addSuppressed(snapshotFailure);
+				}
 			}
-			recordChange(before, AgentBlockSnapshot.capture(level, pos));
 		}
 
 		private void recordChange(AgentBlockSnapshot before, AgentBlockSnapshot after) {
+			initial.putIfAbsent(before.pos(), before);
 			AgentBlockChange change = new AgentBlockChange(before, after);
 			if (change.changed()) {
 				changes.add(change);
 			}
+		}
+
+		/** Record settled neighbor states, one read unit per tick step, before publication. */
+		private boolean reconcileStep() {
+			if (reconciliation == null) reconciliation = initial.values().iterator();
+			if (reconciliation.hasNext()) {
+				AgentBlockSnapshot before = reconciliation.next();
+				ServerEditScheduler.requireLoaded(level, before.pos());
+				AgentBlockChange change = new AgentBlockChange(before, AgentBlockSnapshot.capture(level, before.pos()));
+				if (change.changed()) settled.add(change);
+				return false;
+			}
+			changes.clear(); changes.addAll(settled);
+			return true;
 		}
 
 		private void include(BlockPos pos) {

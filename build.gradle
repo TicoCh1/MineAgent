@@ -73,9 +73,12 @@ tasks.register('regressionTest', JavaExec) {
 }
 
 tasks.named('test') {
+	// This project uses the mandatory regressionTest Java entry point rather than a JUnit engine.
+	failOnNoDiscoveredTests = false
 	exclude '**/RegressionSuite*'
 	exclude '**/MeshRegressionTests*'
 	exclude '**/PythonRegressionTests*'
+    exclude '**/PaletteRegressionTests*'
     exclude '**/CaptureRegressionTests*'
 }
 

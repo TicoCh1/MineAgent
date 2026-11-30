@@ -26,6 +26,8 @@ import com.tico.mineagent.agent.AgentProviderType;
 import com.tico.mineagent.agent.AgentRuntime;
 import com.tico.mineagent.mcp.MineAgentMcpServer;
 import com.tico.mineagent.web.MineAgentWebHost;
+import com.tico.mineagent.permission.MineAgentPermissions;
+import com.tico.mineagent.server.ServerAgentRouter;
 
 public final class MineAgentAgentCommands {
 	private static final DynamicCommandExceptionType UNKNOWN_PROVIDER = new DynamicCommandExceptionType(
@@ -37,6 +39,7 @@ public final class MineAgentAgentCommands {
 
 	public static LiteralArgumentBuilder<CommandSourceStack> configure() {
 		return Commands.literal("config")
+				.requires(source -> source.getEntity() instanceof ServerPlayer player && MineAgentPermissions.canConfigurePersonal(player))
 				.then(Commands.argument("provider", StringArgumentType.word())
 						.suggests(MineAgentAgentCommands::suggestProviders)
 						.then(Commands.argument("model", StringArgumentType.word())
@@ -69,7 +72,8 @@ public final class MineAgentAgentCommands {
 		player.sendSystemMessage(Component.literal("MineAgent agent bridge is ready."));
 		player.sendSystemMessage(Component.literal("1) Select a sandbox: //mineagent tool, then left/right click two blocks."));
 		player.sendSystemMessage(Component.literal("2) Configure one in-memory API session: //mineagent config <openai|claude> <model> <api_key>"));
-		player.sendSystemMessage(Component.literal("   Environment alternative: OPENAI_API_KEY + MINEAGENT_OPENAI_MODEL, or ANTHROPIC_API_KEY + MINEAGENT_CLAUDE_MODEL."));
+		player.sendSystemMessage(Component.literal("   Integrated-server environment alternative: OPENAI_API_KEY + MINEAGENT_OPENAI_MODEL, or ANTHROPIC_API_KEY + MINEAGENT_CLAUDE_MODEL."));
+		player.sendSystemMessage(Component.literal("   Agent credential pipeline: " + ServerAgentRouter.summary(player) + ". Server-managed profiles are assigned by level-4 administrators."));
 		player.sendSystemMessage(Component.literal("   Warning: commands may be visible in server logs. Prefer env vars outside private single-player tests."));
 		player.sendSystemMessage(Component.literal("3) Preferred host UI: //mineagent web start, then use the local browser UI."));
 		player.sendSystemMessage(Component.literal("   Command-only start: //mineagent agent start <building task>"));
@@ -81,6 +85,7 @@ public final class MineAgentAgentCommands {
 
 	private static LiteralArgumentBuilder<CommandSourceStack> host() {
 		return Commands.literal("host")
+				.requires(MineAgentPermissions::canManageHost)
 				.executes(MineAgentAgentCommands::hostStatus)
 				.then(Commands.literal("internal")
 						.executes(context -> setHostMode(context, AgentHostMode.INTERNAL)))
@@ -90,6 +95,7 @@ public final class MineAgentAgentCommands {
 
 	private static LiteralArgumentBuilder<CommandSourceStack> mcp(CommandBuildContext registryAccess) {
 		return Commands.literal("mcp")
+				.requires(MineAgentPermissions::canManageHost)
 				.executes(MineAgentAgentCommands::mcpStatus)
 				.then(Commands.literal("start")
 						.executes(context -> startMcp(context, registryAccess, MineAgentMcpServer.defaultPort()))
@@ -104,12 +110,13 @@ public final class MineAgentAgentCommands {
 	private static int hostStatus(CommandContext<CommandSourceStack> context) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
 		ServerPlayer player = context.getSource().getPlayerOrException();
 		player.sendSystemMessage(Component.literal("MineAgent host mode: " + AgentHostModes.get(player).id()));
-		player.sendSystemMessage(Component.literal("MineAgent external MCP: " + MineAgentMcpServer.instance().status()));
+		player.sendSystemMessage(Component.literal("MineAgent external MCP: " + MineAgentMcpServer.instance().status(player)));
 		return 1;
 	}
 
 	private static int setHostMode(CommandContext<CommandSourceStack> context, AgentHostMode mode) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
 		ServerPlayer player = context.getSource().getPlayerOrException();
+		AgentRuntime.instance().stop(player);
 		AgentHostModes.set(player, mode);
 		player.sendSystemMessage(Component.literal("MineAgent host mode set to " + mode.id() + "."));
 		if (mode == AgentHostMode.EXTERNAL) {
@@ -130,7 +137,7 @@ public final class MineAgentAgentCommands {
 
 	private static int stopMcp(CommandContext<CommandSourceStack> context) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
 		ServerPlayer player = context.getSource().getPlayerOrException();
-		MineAgentMcpServer.instance().stop();
+		MineAgentMcpServer.instance().stop(player);
 		AgentHostModes.set(player, AgentHostMode.INTERNAL);
 		player.sendSystemMessage(Component.literal("MineAgent external MCP server stopped. Host mode set to internal."));
 		return 1;
@@ -139,7 +146,7 @@ public final class MineAgentAgentCommands {
 	private static int mcpStatus(CommandContext<CommandSourceStack> context) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
 		ServerPlayer player = context.getSource().getPlayerOrException();
 		player.sendSystemMessage(Component.literal("MineAgent host mode: " + AgentHostModes.get(player).id()));
-		player.sendSystemMessage(Component.literal("MineAgent external MCP: " + MineAgentMcpServer.instance().status()));
+		player.sendSystemMessage(Component.literal("MineAgent external MCP: " + MineAgentMcpServer.instance().status(player)));
 		return 1;
 	}
 
@@ -180,8 +187,9 @@ public final class MineAgentAgentCommands {
 		ServerPlayer player = context.getSource().getPlayerOrException();
 		player.sendSystemMessage(Component.literal("MineAgent host mode: " + AgentHostModes.get(player).id()));
 		player.sendSystemMessage(Component.literal("MineAgent agent status: " + AgentRuntime.instance().status(player)));
-		player.sendSystemMessage(Component.literal("MineAgent Web UI: " + MineAgentWebHost.instance().status()));
-		player.sendSystemMessage(Component.literal("MineAgent external MCP: " + MineAgentMcpServer.instance().status()));
+		player.sendSystemMessage(Component.literal("MineAgent credential pipeline: " + ServerAgentRouter.summary(player)));
+		player.sendSystemMessage(Component.literal("MineAgent Web UI: " + MineAgentWebHost.instance().status(player)));
+		player.sendSystemMessage(Component.literal("MineAgent external MCP: " + MineAgentMcpServer.instance().status(player)));
 		return 1;
 	}
 

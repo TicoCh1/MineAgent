@@ -6,11 +6,16 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import net.minecraft.commands.arguments.blocks.BlockInput;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -22,8 +27,74 @@ import com.tico.mineagent.history.AgentBlockChange;
 import com.tico.mineagent.history.AgentBlockSnapshot;
 import com.tico.mineagent.history.AgentEditRecord;
 import com.tico.mineagent.sandbox.SandboxSession;
+import com.tico.mineagent.scheduler.BlockBoxCursor;
+import com.tico.mineagent.scheduler.ServerEditScheduler;
+import com.tico.mineagent.scheduler.TickWorkQueue;
 
 public final class GeometryEditService {
+	/** Commit a prepared plan across ticks, retaining one history record and final states. */
+	public static CompletableFuture<GeometryEditResult> placeMeshAsync(ServerPlayer owner, ServerLevel level, SandboxSession sandbox,
+			Map<BlockPos, BlockState> states, com.tico.mineagent.mask.AgentMask mask,
+			long preSkippedSandbox, long preSkippedWorld, List<String> warnings, String label) {
+		EditRegionLimiter.requireBudget(label, states.size());
+		Map<BlockPos, BlockState> plan = new LinkedHashMap<>();
+		states.forEach((pos, state) -> plan.put(pos.immutable(), state));
+		return ServerEditScheduler.submit(owner, level, sandbox, () -> new TickWorkQueue.Work<>() {
+			final EditRun run = new EditRun(level, null, sandbox, sandboxMask(sandbox), warnings, label);
+			final Map<BlockPos, AgentBlockSnapshot> before = new LinkedHashMap<>();
+			final List<AgentBlockChange> settled = new ArrayList<>();
+			Iterator<Map.Entry<BlockPos, BlockState>> placements = plan.entrySet().iterator();
+			Iterator<Map.Entry<BlockPos, AgentBlockSnapshot>> reconciliation;
+			int reconciled;
+			{ run.addPreSkipped(preSkippedSandbox, preSkippedWorld); }
+			public boolean step() {
+				if (placements.hasNext()) {
+					var entry = placements.next();
+					BlockPos pos = entry.getKey();
+					if (sandboxMask(sandbox).test(pos) && EditRegionLimiter.insideWorld(level, pos)) {
+						ServerEditScheduler.requireLoaded(level, pos);
+						if (mask != null && !mask.test(level, pos)) { run.skipByMask(); return false; }
+						before.put(pos, AgentBlockSnapshot.capture(level, pos));
+					}
+					run.placeState(pos, entry.getValue());
+					return false;
+				}
+				if (reconciliation == null) reconciliation = before.entrySet().iterator();
+				if (reconciliation.hasNext()) {
+					var entry = reconciliation.next();
+					ServerEditScheduler.requireLoaded(level, entry.getKey());
+					AgentBlockSnapshot after = AgentBlockSnapshot.capture(level, entry.getKey());
+					AgentBlockChange change = new AgentBlockChange(entry.getValue(), after);
+					if (change.changed()) settled.add(change);
+					if (!after.state().equals(plan.get(entry.getKey()))) reconciled++;
+					return false;
+				}
+				return true;
+			}
+			public GeometryEditResult finish() {
+				run.changes.clear(); run.changes.addAll(settled);
+				if (reconciled > 0) warnings.add(reconciled + " planned mesh state(s) differ after neighbor updates; inspect a synchronized capture before relying on the fitted silhouette.");
+				return run.result();
+			}
+			public void abort(Throwable cause) { run.result(); }
+		});
+	}
+
+	public static CompletableFuture<GeometryEditResult> fillBoxAsync(ServerPlayer owner, ServerLevel level, SandboxSession sandbox,
+			BlockInput block, BlockPos first, BlockPos second, List<String> warnings) {
+		EditRegionLimiter.ClippedBox region = EditRegionLimiter.clipBox(level, sandbox, min(first, second), max(first, second), warnings, "box");
+		return ServerEditScheduler.submit(owner, level, sandbox, () -> new TickWorkQueue.Work<>() {
+			final EditRun run = new EditRun(level, block, sandbox, sandboxMask(sandbox), warnings, "box");
+			final Iterator<BlockPos> positions = region.hasBlocks() ? new BlockBoxCursor(region.min(), region.max()) : java.util.Collections.emptyIterator();
+			{ run.addPreSkipped(region.skippedOutsideSandbox(), region.skippedOutsideWorld()); }
+			public boolean step() {
+				if (!positions.hasNext()) return true;
+				BlockPos pos = positions.next(); ServerEditScheduler.requireLoaded(level, pos); run.place(pos); return false;
+			}
+			public GeometryEditResult finish() { return run.result(); }
+			public void abort(Throwable cause) { run.result(); }
+		});
+	}
 	/** Apply a fully prepared mesh plan as one history record, with final-state snapshots. */
 	public static GeometryEditResult placeMesh(ServerLevel level, SandboxSession sandbox,
 			java.util.Map<BlockPos, BlockState> states, com.tico.mineagent.mask.AgentMask mask,
@@ -427,6 +498,7 @@ public final class GeometryEditService {
 		private final List<String> warnings;
 		private final String label;
 		private final List<AgentBlockChange> changes = new ArrayList<>();
+		private boolean historyRecorded;
 		private long candidates;
 		private int changed;
 		private int unchanged;
@@ -442,6 +514,8 @@ public final class GeometryEditService {
 		private int maxZ;
 
 		private EditRun(ServerLevel level, BlockInput block, SandboxSession sandbox, GeometryMask hardMask, List<String> warnings, String label) {
+			if (!level.getServer().isSameThread()) throw new IllegalStateException("World edits require the server thread.");
+			ServerEditScheduler.requireSynchronousWriteAllowed(level, sandbox);
 			sandbox.requirePrototypeEditSlot(label);
 			this.level = level;
 			this.block = block;
@@ -463,17 +537,7 @@ public final class GeometryEditService {
 			}
 
 			includeAffected(pos);
-			AgentBlockSnapshot before = AgentBlockSnapshot.capture(level, pos);
-			if (block.place(level, pos, Block.UPDATE_ALL)) {
-				changed++;
-			} else {
-				unchanged++;
-			}
-			AgentBlockSnapshot after = AgentBlockSnapshot.capture(level, pos);
-			AgentBlockChange change = new AgentBlockChange(before, after);
-			if (change.changed()) {
-				changes.add(change);
-			}
+			mutate(pos, () -> block.place(level, pos, Block.UPDATE_ALL));
 		}
 
 		private void placeState(BlockPos pos, BlockState state) {
@@ -488,16 +552,25 @@ public final class GeometryEditService {
 			}
 
 			includeAffected(pos);
+			mutate(pos, () -> level.setBlock(pos, state, Block.UPDATE_ALL));
+		}
+
+		private void mutate(BlockPos pos, java.util.function.BooleanSupplier action) {
 			AgentBlockSnapshot before = AgentBlockSnapshot.capture(level, pos);
-			if (level.setBlock(pos, state, Block.UPDATE_ALL)) {
-				changed++;
-			} else {
-				unchanged++;
-			}
-			AgentBlockSnapshot after = AgentBlockSnapshot.capture(level, pos);
-			AgentBlockChange change = new AgentBlockChange(before, after);
-			if (change.changed()) {
-				changes.add(change);
+			Throwable mutationFailure = null;
+			try {
+				if (action.getAsBoolean()) changed++; else unchanged++;
+			} catch (RuntimeException | Error exception) {
+				mutationFailure = exception;
+				throw exception;
+			} finally {
+				try {
+					AgentBlockChange change = new AgentBlockChange(before, AgentBlockSnapshot.capture(level, pos));
+					if (change.changed()) changes.add(change);
+				} catch (RuntimeException | Error snapshotFailure) {
+					if (mutationFailure == null) throw snapshotFailure;
+					if (snapshotFailure != mutationFailure) mutationFailure.addSuppressed(snapshotFailure);
+				}
 			}
 		}
 
@@ -515,8 +588,9 @@ public final class GeometryEditService {
 		private GeometryEditResult result() {
 			BlockPos affectedMin = hasAffectedBounds ? new BlockPos(minX, minY, minZ) : BlockPos.ZERO;
 			BlockPos affectedMax = hasAffectedBounds ? new BlockPos(maxX, maxY, maxZ) : BlockPos.ZERO;
-			if (!changes.isEmpty()) {
-				sandbox.recordEdit(new AgentEditRecord(label, changes, affectedMin, affectedMax));
+			if (!historyRecorded && !changes.isEmpty()) {
+				sandbox.recordEdit(new AgentEditRecord(label, changes, affectedMin, affectedMax, level.dimension().location().toString()));
+				historyRecorded = true;
 			}
 			return new GeometryEditResult(candidates, changed, unchanged, skippedOutsideSandbox, skippedOutsideWorld, skippedByMask, hasAffectedBounds, affectedMin, affectedMax, List.copyOf(warnings));
 		}

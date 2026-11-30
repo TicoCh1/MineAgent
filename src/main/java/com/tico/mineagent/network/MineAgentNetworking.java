@@ -2,10 +2,7 @@ package com.tico.mineagent.network;
 
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.UUID;
 
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
@@ -25,14 +22,13 @@ import com.tico.mineagent.raycast.RaycastMode;
 import com.tico.mineagent.sandbox.SandboxPermissionMode;
 import com.tico.mineagent.sandbox.SandboxSession;
 import com.tico.mineagent.sandbox.SandboxSessions;
+import com.tico.mineagent.permission.MineAgentPermissions;
 
 public final class MineAgentNetworking {
-	private static final AtomicInteger NEXT_RAYCAST_REQUEST_ID = new AtomicInteger();
-	private static final AtomicInteger NEXT_GPU_CAPTURE_REQUEST_ID = new AtomicInteger();
-	private static final AtomicInteger NEXT_CLIENT_SYNC_REQUEST_ID = new AtomicInteger();
-	private static final ConcurrentMap<Integer, CompletableFuture<RaycastResultPayload>> PENDING_RAYCASTS = new ConcurrentHashMap<>();
-	private static final ConcurrentMap<Integer, CompletableFuture<GpuCaptureResultPayload>> PENDING_GPU_CAPTURES = new ConcurrentHashMap<>();
-	private static final ConcurrentMap<Integer, CompletableFuture<Boolean>> PENDING_CLIENT_SYNCS = new ConcurrentHashMap<>();
+	private static final PendingClientRequests<RaycastResultPayload> PENDING_RAYCASTS = new PendingClientRequests<>();
+	private static final PendingClientRequests<GpuCaptureResultPayload> PENDING_GPU_CAPTURES = new PendingClientRequests<>();
+	private static final PendingClientRequests<Boolean> PENDING_CLIENT_SYNCS = new PendingClientRequests<>();
+	private static final CaptureTransferInbox CAPTURE_UPLOADS = new CaptureTransferInbox();
 	private static CommandBuildContext commandBuildContext;
 
 	private MineAgentNetworking() {
@@ -47,9 +43,11 @@ public final class MineAgentNetworking {
 		PayloadTypeRegistry.playS2C().register(WebUiOpenPayload.ID, WebUiOpenPayload.CODEC);
 		PayloadTypeRegistry.playS2C().register(RaycastRequestPayload.ID, RaycastRequestPayload.CODEC);
 		PayloadTypeRegistry.playS2C().register(GpuCaptureRequestPayload.ID, GpuCaptureRequestPayload.CODEC);
+		PayloadTypeRegistry.playS2C().register(CaptureUploadReadyPayload.ID, CaptureUploadReadyPayload.CODEC);
 		PayloadTypeRegistry.playC2S().register(AgentClientSyncAckPayload.ID, AgentClientSyncAckPayload.CODEC);
 		PayloadTypeRegistry.playC2S().register(RaycastResultPayload.ID, RaycastResultPayload.CODEC);
 		PayloadTypeRegistry.playC2S().register(GpuCaptureResultPayload.ID, GpuCaptureResultPayload.CODEC);
+		PayloadTypeRegistry.playC2S().register(CaptureImageChunkPayload.ID, CaptureImageChunkPayload.CODEC);
 		PayloadTypeRegistry.playC2S().register(AgentUiConfigurePayload.ID, AgentUiConfigurePayload.CODEC);
 		PayloadTypeRegistry.playC2S().register(AgentUiStartPayload.ID, AgentUiStartPayload.CODEC);
 		PayloadTypeRegistry.playC2S().register(AgentUiStopPayload.ID, AgentUiStopPayload.CODEC);
@@ -68,16 +66,29 @@ public final class MineAgentNetworking {
 		ServerPlayNetworking.registerGlobalReceiver(AgentClientSyncAckPayload.ID, MineAgentNetworking::handleClientSyncAck);
 		ServerPlayNetworking.registerGlobalReceiver(RaycastResultPayload.ID, MineAgentNetworking::handleRaycastResult);
 		ServerPlayNetworking.registerGlobalReceiver(GpuCaptureResultPayload.ID, MineAgentNetworking::handleGpuCaptureResult);
+		ServerPlayNetworking.registerGlobalReceiver(CaptureImageChunkPayload.ID, MineAgentNetworking::handleCaptureImageChunk);
 	}
 
 	public static void clearPendingRequests() {
-		PENDING_RAYCASTS.values().forEach(future -> future.cancel(false));
-		PENDING_GPU_CAPTURES.values().forEach(future -> future.cancel(false));
-		PENDING_CLIENT_SYNCS.values().forEach(future -> future.cancel(false));
 		PENDING_RAYCASTS.clear();
 		PENDING_GPU_CAPTURES.clear();
 		PENDING_CLIENT_SYNCS.clear();
+		CAPTURE_UPLOADS.clear();
+		CaptureResultSecurity.clear();
 		commandBuildContext = null;
+	}
+
+	public static void cancelPendingRequests(UUID playerId) {
+		PENDING_RAYCASTS.cancel(playerId);
+		PENDING_GPU_CAPTURES.cancel(playerId);
+		PENDING_CLIENT_SYNCS.cancel(playerId);
+	}
+
+	public static boolean supportsAgentClient(ServerPlayer player) {
+		return ServerPlayNetworking.canSend(player, AgentClientSyncRequestPayload.ID)
+				&& ServerPlayNetworking.canSend(player, RaycastRequestPayload.ID)
+				&& ServerPlayNetworking.canSend(player, GpuCaptureRequestPayload.ID)
+				&& ServerPlayNetworking.canSend(player, CaptureUploadReadyPayload.ID);
 	}
 
 	public static void setCommandBuildContext(CommandBuildContext registryAccess) {
@@ -138,12 +149,9 @@ public final class MineAgentNetworking {
 			return CompletableFuture.completedFuture(false);
 		}
 
-		int requestId = NEXT_CLIENT_SYNC_REQUEST_ID.incrementAndGet();
-		CompletableFuture<Boolean> future = new CompletableFuture<>();
-		PENDING_CLIENT_SYNCS.put(requestId, future);
-		future.orTimeout(10, TimeUnit.SECONDS).whenComplete((result, throwable) -> PENDING_CLIENT_SYNCS.remove(requestId));
-		ServerPlayNetworking.send(player, new AgentClientSyncRequestPayload(requestId, clientTicks));
-		return future;
+		var pending = PENDING_CLIENT_SYNCS.register(player.getUUID(), 10, Boolean.TRUE::equals);
+		ServerPlayNetworking.send(player, new AgentClientSyncRequestPayload(pending.id(), clientTicks));
+		return pending.future();
 	}
 
 	public static void requestClientRaycast(ServerPlayer player, double fovDegrees, RaycastMode mode) {
@@ -161,13 +169,14 @@ public final class MineAgentNetworking {
 			return failedFuture("MineAgent raycast is unavailable because this client did not register the raycast channel.");
 		}
 
-		int requestId = NEXT_RAYCAST_REQUEST_ID.incrementAndGet();
-		CompletableFuture<RaycastResultPayload> future = new CompletableFuture<>();
-		PENDING_RAYCASTS.put(requestId, future);
-		future.orTimeout(90, TimeUnit.SECONDS).whenComplete((result, throwable) -> PENDING_RAYCASTS.remove(requestId));
-		ServerPlayNetworking.send(player, new RaycastRequestPayload(requestId, resolution, fovDegrees, mode));
+		int resolvedResolution = java.util.Arrays.stream(new int[] {128, 224, 256, 512, 768}).boxed()
+				.min(java.util.Comparator.comparingLong(value -> Math.abs((long) resolution - value))).orElse(224);
+		var pending = PENDING_RAYCASTS.register(player.getUUID(), 90, result -> validRaycast(result, resolvedResolution, mode));
+		CAPTURE_UPLOADS.register("raycast", pending.id(), player.getUUID(), resolvedResolution, resolvedResolution, player.level().getServer().getServerDirectory(), player.level().dimension().location().toString());
+		pending.future().whenComplete((result, failure) -> CAPTURE_UPLOADS.remove("raycast", pending.id()));
+		ServerPlayNetworking.send(player, new RaycastRequestPayload(pending.id(), resolvedResolution, fovDegrees, mode));
 		sendAgentLog(player, "ui", "MineAgent requested " + mode.id() + " raycast for agent at " + resolution + "x" + resolution + " / " + fovDegrees + " degree FOV.");
-		return future;
+		return pending.future();
 	}
 
 	public static CompletableFuture<GpuCaptureResultPayload> requestClientGpuCaptureForAgent(ServerPlayer player, GpuCaptureRequestPayload request) {
@@ -175,13 +184,15 @@ public final class MineAgentNetworking {
 			return failedGpuFuture("MineAgent GPU capture is unavailable because this client did not register the GPU capture channel.");
 		}
 
-		int requestId = NEXT_GPU_CAPTURE_REQUEST_ID.incrementAndGet();
-		CompletableFuture<GpuCaptureResultPayload> future = new CompletableFuture<>();
-		PENDING_GPU_CAPTURES.put(requestId, future);
-		future.orTimeout(120, TimeUnit.SECONDS).whenComplete((result, throwable) -> PENDING_GPU_CAPTURES.remove(requestId));
-		ServerPlayNetworking.send(player, request.withRequestId(requestId));
+		int width = Math.clamp(request.width() <= 0 ? 512 : request.width(), 256, 1920);
+		int height = Math.clamp(request.height() <= 0 ? 512 : request.height(), 256, 1080);
+		String resultType = request.options().has("section") ? "section" : request.captureType();
+		var pending = PENDING_GPU_CAPTURES.register(player.getUUID(), 120, result -> validGpuCapture(result, width, height, resultType));
+		CAPTURE_UPLOADS.register("gpu", pending.id(), player.getUUID(), width, height, player.level().getServer().getServerDirectory(), player.level().dimension().location().toString());
+		pending.future().whenComplete((result, failure) -> CAPTURE_UPLOADS.remove("gpu", pending.id()));
+		ServerPlayNetworking.send(player, request.withRequestId(pending.id()));
 		sendAgentLog(player, "ui", "MineAgent requested " + request.captureType() + " GPU capture at " + request.width() + "x" + request.height() + " / " + (GpuCaptureRequestPayload.ORTHOGRAPHIC.equals(request.captureType()) ? request.viewHeight() + " block view height." : request.fovDegrees() + " degree FOV."));
-		return future;
+		return pending.future();
 	}
 
 	public static void requestClientGpuCapture(ServerPlayer player, GpuCaptureRequestPayload request) {
@@ -198,6 +209,10 @@ public final class MineAgentNetworking {
 		ServerPlayer player = context.player();
 		if (!hasMineAgentPermission(player)) {
 			sendAgentLog(player, "error", "MineAgent UI request rejected: permission level 2 is required.");
+			return;
+		}
+		if (!MineAgentPermissions.canConfigurePersonal(player)) {
+			sendAgentLog(player, "error", "Personal API configuration is unavailable in the server-managed pipeline.");
 			return;
 		}
 
@@ -245,6 +260,10 @@ public final class MineAgentNetworking {
 		String model = payload.model().trim();
 		String apiKey = payload.apiKey().trim();
 		if (!apiKey.isBlank()) {
+			if (!MineAgentPermissions.canConfigurePersonal(player)) {
+				sendAgentLog(player, "error", "Personal API configuration is unavailable in the server-managed pipeline.");
+				return;
+			}
 			if (model.isBlank()) {
 				sendAgentLog(player, "error", "MineAgent start rejected: model is required when a new API key is supplied.");
 				return;
@@ -286,7 +305,7 @@ public final class MineAgentNetworking {
 
 	private static void handleStop(AgentUiStopPayload payload, ServerPlayNetworking.Context context) {
 		ServerPlayer player = context.player();
-		if (!hasMineAgentPermission(player)) {
+		if (!MineAgentPermissions.canBuild(player)) {
 			sendAgentLog(player, "error", "MineAgent UI request rejected: permission level 2 is required.");
 			return;
 		}
@@ -313,7 +332,7 @@ public final class MineAgentNetworking {
 
 	private static void handleSandboxPermission(AgentSandboxPermissionPayload payload, ServerPlayNetworking.Context context) {
 		ServerPlayer player = context.player();
-		if (!hasMineAgentPermission(player)) {
+		if (!MineAgentPermissions.canBuild(player)) {
 			sendAgentLog(player, "error", "MineAgent UI request rejected: permission level 2 is required.");
 			return;
 		}
@@ -323,8 +342,14 @@ public final class MineAgentNetworking {
 			sendAgentLog(player, "error", "Unknown sandbox permission mode: " + payload.mode());
 			return;
 		}
+		if (mode == SandboxPermissionMode.FULL && !MineAgentPermissions.canUseFullAccess(player)) {
+			sendAgentLog(player, "error", "Full world access requires permission level 3.");
+			return;
+		}
 
 		SandboxSession sandbox = SandboxSessions.get(player);
+		AgentRuntime.instance().stop(player);
+		cancelPendingRequests(player.getUUID());
 		sandbox.setPermissionMode(mode);
 		SandboxSessions.sync(player);
 		sendAgentLog(player, "ok", "Sandbox permission mode set to " + mode.label() + ".");
@@ -345,41 +370,82 @@ public final class MineAgentNetworking {
 	}
 
 	private static void handleClientSyncAck(AgentClientSyncAckPayload payload, ServerPlayNetworking.Context context) {
-		CompletableFuture<Boolean> future = PENDING_CLIENT_SYNCS.remove(payload.requestId());
-		if (future != null) {
-			future.complete(true);
-		}
+		PENDING_CLIENT_SYNCS.complete(payload.requestId(), context.player().getUUID(), true);
 	}
 
 	private static void handleRaycastResult(RaycastResultPayload payload, ServerPlayNetworking.Context context) {
-		CompletableFuture<RaycastResultPayload> future = PENDING_RAYCASTS.get(payload.requestId());
-		if (future != null) {
-			future.complete(payload);
-		}
+		UUID owner = context.player().getUUID();
+		if (!PENDING_RAYCASTS.owns(payload.requestId(), owner)) return;
+		if (!validCaptureDimension("raycast", payload.requestId(), context.player())) return;
+		if (!payload.ok()) { PENDING_RAYCASTS.complete(payload.requestId(), owner, payload); return; }
+		CAPTURE_UPLOADS.finish("raycast", payload.requestId(), owner, 4, "{}").whenComplete((paths, failure) -> {
+			if (failure != null) PENDING_RAYCASTS.fail(payload.requestId(), owner, failure);
+			else PENDING_RAYCASTS.complete(payload.requestId(), owner, new RaycastResultPayload(payload.requestId(), payload.ok(), payload.mode(), payload.resolution(), payload.fovDegrees(), payload.durationMillis(), payload.hitPixels(), payload.airPixels(), payload.outOfSandboxPixels(), payload.cameraX(), payload.cameraY(), payload.cameraZ(), payload.message(), String.join("\n", paths)));
+		});
 	}
 
 	private static void handleGpuCaptureResult(GpuCaptureResultPayload payload, ServerPlayNetworking.Context context) {
-		CompletableFuture<GpuCaptureResultPayload> future = PENDING_GPU_CAPTURES.get(payload.requestId());
-		if (future != null) {
-			future.complete(payload);
+		UUID owner = context.player().getUUID();
+		if (!PENDING_GPU_CAPTURES.owns(payload.requestId(), owner)) return;
+		if (!validCaptureDimension("gpu", payload.requestId(), context.player())) return;
+		if (!payload.ok()) { PENDING_GPU_CAPTURES.complete(payload.requestId(), owner, payload); return; }
+		CAPTURE_UPLOADS.finish("gpu", payload.requestId(), owner, payload.imageCount(), payload.metadataJson()).whenComplete((paths, failure) -> {
+			if (failure != null) PENDING_GPU_CAPTURES.fail(payload.requestId(), owner, failure);
+			else PENDING_GPU_CAPTURES.complete(payload.requestId(), owner, new GpuCaptureResultPayload(payload.requestId(), payload.ok(), payload.captureType(), payload.width(), payload.height(), payload.fovDegrees(), payload.durationMillis(), payload.imageCount(), payload.labels(), payload.message(), String.join("\n", paths), payload.metadataJson()));
+		});
+	}
+
+	private static void handleCaptureImageChunk(CaptureImageChunkPayload payload, ServerPlayNetworking.Context context) {
+		UUID owner = context.player().getUUID();
+		boolean own = "raycast".equals(payload.kind()) ? PENDING_RAYCASTS.owns(payload.requestId(), owner) : PENDING_GPU_CAPTURES.owns(payload.requestId(), owner);
+		if (!own) return;
+		if (!validCaptureDimension(payload.kind(), payload.requestId(), context.player())) return;
+		try { CAPTURE_UPLOADS.accept(payload, owner); }
+		catch (RuntimeException failure) {
+			if ("raycast".equals(payload.kind())) PENDING_RAYCASTS.fail(payload.requestId(), owner, failure);
+			else PENDING_GPU_CAPTURES.fail(payload.requestId(), owner, failure);
 		}
 	}
 
+	private static boolean validCaptureDimension(String kind, int id, ServerPlayer player) {
+		UUID owner = player.getUUID();
+		if (CAPTURE_UPLOADS.matchesDimension(kind, id, owner, player.level().dimension().location().toString())) return true;
+		IllegalStateException failure = new IllegalStateException("Capture owner changed dimension before the result arrived.");
+		if ("raycast".equals(kind)) PENDING_RAYCASTS.fail(id, owner, failure);
+		else PENDING_GPU_CAPTURES.fail(id, owner, failure);
+		return false;
+	}
+
+	private static boolean validRaycast(RaycastResultPayload result, int resolution, RaycastMode mode) {
+		long pixels = (long) resolution * resolution;
+		return !result.ok() || (result.resolution() == resolution && result.mode().equals(mode.id()) && result.durationMillis() >= 0
+				&& Double.isFinite(result.fovDegrees()) && result.fovDegrees() >= 1 && result.fovDegrees() <= 170
+				&& Double.isFinite(result.cameraX()) && Double.isFinite(result.cameraY()) && Double.isFinite(result.cameraZ())
+				&& result.hitPixels() >= 0 && result.airPixels() >= 0 && result.outOfSandboxPixels() >= 0
+				&& (long) result.hitPixels() + result.airPixels() + result.outOfSandboxPixels() <= pixels);
+	}
+	private static boolean validGpuCapture(GpuCaptureResultPayload result, int width, int height, String type) {
+		return !result.ok() || (result.width() == width && result.height() == height && result.captureType().equals(type)
+				&& result.imageCount() >= 1 && result.imageCount() <= CaptureImageChunkPayload.MAX_IMAGES && result.durationMillis() >= 0
+				&& Double.isFinite(result.fovDegrees()) && result.fovDegrees() >= 30 && result.fovDegrees() <= 90);
+	}
+
 	private static boolean hasMineAgentPermission(ServerPlayer player) {
-		return player.createCommandSourceStack().hasPermission(2);
+		try { MineAgentPermissions.requireBuild(player); return true; }
+		catch (IllegalStateException rejected) { return false; }
 	}
 
 	private static AgentUiStatePayload snapshot(ServerPlayer player, boolean openScreen) {
-		Optional<AgentCredentials> configured = AgentConfigStore.configured(player);
-		String providerId = configured.map(credentials -> credentials.provider().id()).orElse("openai");
-		String model = configured.map(AgentCredentials::model).orElse("");
+		var route = com.tico.mineagent.server.ServerAgentRouter.routeState(player);
+		String providerId = route.provider().isBlank() ? "openai" : route.provider();
+		String model = route.model();
 		SandboxSession sandbox = SandboxSessions.get(player);
 		return new AgentUiStatePayload(
 				openScreen,
-				configured.isPresent(),
+				route.configured(),
 				providerId,
 				model,
-				AgentRuntime.instance().status(player),
+				AgentRuntime.instance().status(player) + "; " + com.tico.mineagent.server.ServerAgentRouter.summary(player),
 				AgentRuntime.instance().isAwaitingApproval(player),
 				AgentRuntime.instance().completedSteps(player),
 				sandbox.activeProjectId(),
